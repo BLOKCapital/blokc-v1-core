@@ -9,6 +9,7 @@ import { Facet } from "src/garden/facets/Facet.sol";
 import { FeeBase } from "src/garden/facets/feeBase/FeeBase.sol";
 import { IFacetRegistry } from "src/interfaces/IFacetRegistry.sol";
 import { LibDiamond } from "src/garden/libraries/LibDiamond.sol";
+import { LibRebalancerApprovals } from "src/garden/libraries/LibRebalancerApprovals.sol";
 
 /// @notice Thrown when approving the zero address as spender
 error ApproveFacet_ZeroSpender();
@@ -31,18 +32,18 @@ error ApproveFacet_ZeroToken();
  *
  *         The CumulativeRebalancer pulls component balances out of gardens via
  *         `safeTransferFrom(garden, rebalancer, balance)`, which requires the garden —
- *         as the token holder — to have granted allowance first. A diamond cannot call
- *         ERC20.approve on its own, so the garden owner sets (and can refresh) the
- *         allowances here.
+ *         as the token holder — to have granted allowance first. The garden grants the
+ *         canonical Rebalancer that allowance itself, on every session token, when it
+ *         connects to an index (IndexBase, LibRebalancerApprovals). This facet lets the
+ *         owner add grants to the canonical Rebalancer outside a fee session.
  *
  *         Installed on INDEX gardens via the FacetRegistry's INDEX module (bumping the
  *         module version), then picked up by each garden's normal two-step upgrade.
  *
- *         A recorded fee session blocks approvals: with a basis recorded, the unwind is
+ *         A recorded fee session blocks approveTokens: with a basis recorded, the unwind is
  *         the only sanctioned value exit, and an unscoped max allowance would open a
- *         second, fee-free rail that drains the fee base before settlement. Grant (or
- *         refresh) allowances while the garden has no active fee session — rebalancer
- *         pulls during a rebalance use the already-granted allowances.
+ *         second, fee-free rail that drains the fee base before settlement. The grant made
+ *         by connect is not subject to this block (SPEC: B7).
  *
  *         Grants made here are tracked in ApproveStorage so they can be revoked explicitly
  *         (including after a rebalancer rotation) and are cleared automatically on ownership
@@ -54,6 +55,9 @@ contract ApproveFacet is Facet, FeeBase {
     using EnumerableSet for EnumerableSet.AddressSet;
 
     /// @notice Grants max allowance for `tokens` to `spender` from the garden's balances.
+    /// @dev Owner-only. Reverts FeeFacet_UnwindRequired during a fee session, and reverts
+    ///      unless `spender` is the canonical Rebalancer (SPEC: B7). Each pair is tracked
+    ///      through LibRebalancerApprovals.track and stays tracked through a session (SPEC: B6).
     /// @param tokens Component token addresses (plus USDC when it is not a component of
     ///               the garden's index — the Rebalancer pulls it separately)
     /// @param spender The contract allowed to pull tokens — the DAO's canonical
@@ -82,8 +86,7 @@ contract ApproveFacet is Facet, FeeBase {
 
             // Track the pair so revokeTokens can enumerate it and ownership transfers can
             // clear it before the new owner takes over.
-            approvals.approvedTokens.add(token);
-            approvals.spendersByToken[token].add(spender);
+            LibRebalancerApprovals.track(approvals, token, spender);
         }
     }
 

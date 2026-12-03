@@ -171,11 +171,12 @@ interface IFacetRegistry {
         view
         returns (address feeRegistry, address treasuryRegistry, address onboarderRegistry);
 
-    /// @notice Publishes the DAO's canonical CumulativeRebalancer (approveTokens spender gate)
+    /// @notice Publishes the DAO's canonical CumulativeRebalancer (approveTokens spender gate,
+    ///         and the spender gardens grant session allowances to on connectToIndex)
     function setCanonicalRebalancer(address rebalancer) external;
 
     /// @notice Returns the DAO's canonical rebalancer (zero until published — approveTokens
-    ///         fails closed while unset)
+    ///         fails closed while unset; connectToIndex still connects but grants nothing)
     function getCanonicalRebalancer() external view returns (address);
 
     /// @notice Publishes the DAO's canonical index-module registries (configureIndexModule gate)

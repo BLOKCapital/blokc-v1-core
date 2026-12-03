@@ -131,14 +131,34 @@ interface IIndex {
     event DepositRecorded(address indexed garden, address indexed token, uint256 amount, uint256 usdcValue);
 
     // ========================================================================
+    // Rebalancer allowance lifecycle events
+    // ========================================================================
+
+    /// @notice Emitted when a connect grants the canonical Rebalancer a type(uint256).max
+    ///         allowance on every session token (SPEC: B1)
+    /// @param rebalancer The canonical Rebalancer read from the FacetRegistry during connect
+    /// @param tokens Every granted session token, each once, in no guaranteed order
+    event RebalancerApprovalsGranted(address indexed rebalancer, address[] tokens);
+
+    /// @notice Emitted when a connect finds no canonical Rebalancer published and grants
+    ///         nothing (SPEC: B2)
+    /// @param index The index the garden connected to
+    event RebalancerApprovalsSkipped(address index);
+
+    // ========================================================================
     // Functions
     // ========================================================================
 
     /// @notice Connect the garden to an index for automated rebalancing
+    /// @dev Also grants the canonical Rebalancer a type(uint256).max allowance on every session
+    ///      token (index components plus USDC), or emits RebalancerApprovalsSkipped when no
+    ///      canonical Rebalancer is published. Reverts if any approve fails (SPEC: B1, B2, B3).
     /// @param indexAddress Address of the index contract to connect to
     function connectToIndex(address indexAddress) external;
 
     /// @notice Connect the garden to an index, recording the fee basis and binding the onboarder
+    /// @dev Grants the canonical Rebalancer's allowances exactly like connectToIndex
+    ///      (SPEC: B1, B2, B3).
     /// @param indexAddress Address of the index contract to connect to
     /// @param onboarder The onboarder to bind for this session (must be allowlisted;
     ///        address(0) = none)
