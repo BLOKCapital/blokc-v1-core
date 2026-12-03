@@ -145,6 +145,13 @@ interface IIndex {
     /// @param index The index the garden connected to
     event RebalancerApprovalsSkipped(address index);
 
+    /// @notice Emitted once per exit after every tracked allowance is set to 0 and untracked
+    ///         (SPEC: B4)
+    /// @param tokens Token of each cleared pair, parallel to `spenders`, each pair once, in no
+    ///        guaranteed order; empty when nothing was tracked
+    /// @param spenders Spender of each cleared pair
+    event RebalancerApprovalsRevoked(address[] tokens, address[] spenders);
+
     // ========================================================================
     // Functions
     // ========================================================================
@@ -166,11 +173,15 @@ interface IIndex {
 
     /// @notice Unwind every non-USDC index component to USDC, settle the fee session
     ///        (performance/protocol fees + onboarder cut), and disconnect — atomic
-    /// @dev Owner-only; if any stage aborts the garden stays connected with its basis untouched
+    /// @dev Owner-only; if any stage aborts the garden stays connected with its basis untouched.
+    ///      Also sets every tracked allowance (any token, any spender) to 0 and untracks it,
+    ///      emitting RebalancerApprovalsRevoked; reverts if any revoke fails (SPEC: B4, B5).
     /// @param steps The unwind swap steps (caller/CRE-supplied, PoolRegistry-resolved)
     function unwindAndDisconnect(SwapStep[] calldata steps) external;
 
     /// @notice Disconnect the garden from its connected index
+    /// @dev Also sets every tracked allowance (any token, any spender) to 0 and untracks it,
+    ///      emitting RebalancerApprovalsRevoked; reverts if any revoke fails (SPEC: B4, B5).
     function disconnectFromIndex() external;
 
     /// @notice Create a rebalance intent - calculates target allocations

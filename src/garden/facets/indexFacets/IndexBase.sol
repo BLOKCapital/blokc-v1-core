@@ -184,7 +184,8 @@ error IndexFacet_CircularSwap(address token);
  *
  *      Rebalancer allowances: connectToIndex grants the canonical Rebalancer a type(uint256).max
  *      allowance on every session token (components plus USDC) and tracks each pair in
- *      ApproveStorage, through LibRebalancerApprovals (SPEC: B1).
+ *      ApproveStorage (SPEC: B1). Both exits set every tracked allowance to 0 and untrack it
+ *      (SPEC: B4). Both go through LibRebalancerApprovals.
  */
 abstract contract IndexBase is FeeBase {
     /// @notice Reads the deployer-configured protocol addresses, reverting loudly if the
@@ -324,6 +325,20 @@ abstract contract IndexBase is FeeBase {
         LibRebalancerApprovals.grantAll(rebalancer, _sessionTokens(indexAddress, componentRegistry));
     }
 
+    /// @notice Detaches the garden from `indexAddress` and sets every tracked allowance to 0.
+    /// @dev Called only from the two exits, after their session-clearing writes. Order
+    ///      (SPEC: B4): untrack every pair (copied to memory first), then
+    ///      Index.disconnectGardenFromIndex, then forceApprove(token, spender, 0) per copied pair
+    ///      and one RebalancerApprovalsRevoked. Revokes every tracked pair, not only session
+    ///      tokens or the current canonical Rebalancer (SPEC: B4, B6). Reverts if any revoke
+    ///      fails (SPEC: B5).
+    /// @param indexAddress The index the garden is leaving
+    function _disconnectAndRevokeAll(address indexAddress) internal {
+        (address[] memory tokens, address[] memory spenders) = LibRebalancerApprovals.untrackAll();
+        Index(indexAddress).disconnectGardenFromIndex();
+        LibRebalancerApprovals.revokeAll(tokens, spenders);
+    }
+
     /// @notice Resolves the session tokens: the address of every symbol in the index's
     ///         getWeights(), plus IndexStorage.USDC_ADDRESS, each address once.
     /// @dev No symbol is skipped: if the registry's "USDC" address equals USDC_ADDRESS it
@@ -366,9 +381,12 @@ abstract contract IndexBase is FeeBase {
         }
     }
 
-    /// @notice Disconnects the garden from its currently connected index. Feeable sessions
-    ///         (with a recorded basis) must exit through unwindAndDisconnect — this legacy
-    ///         fee-free path exists only for sessions recorded before the fee layer existed.
+    /// @notice Disconnects the garden from its currently connected index and revokes every
+    ///         tracked allowance. Feeable sessions (with a recorded basis) must exit through
+    ///         unwindAndDisconnect — this legacy fee-free path exists only for sessions recorded
+    ///         before the fee layer existed.
+    /// @dev Order (SPEC: B4): session-clearing writes, then _disconnectAndRevokeAll. Reverts if
+    ///      any revoke fails (SPEC: B5). Owner-only and nonReentrant through IndexFacet.
     function _disconnectFromIndex() internal {
         IndexStorage.Layout storage s = IndexStorage.layout();
         address indexAddress = s.indexAddress;
@@ -383,15 +401,19 @@ abstract contract IndexBase is FeeBase {
         s.indexAddress = address(0);
         LibDiamond.layout().isConnectedToIndex = false;
 
-        Index(indexAddress).disconnectGardenFromIndex();
+        _disconnectAndRevokeAll(indexAddress);
         emit IIndex.IndexDisconnected(indexAddress);
     }
 
     /// @notice Unwinds every non-USDC index component to USDC, settles the fee session
     ///         (performance/protocol fees + onboarder cut), and disconnects the garden — atomic
-    ///         from the investor's point of view. If any stage aborts (value loss, residual
-    ///         component, failed swap), the whole tx reverts and the garden stays connected with
-    ///         its basis untouched.
+    ///         from the investor's point of view, then revokes every tracked allowance. If any
+    ///         stage aborts (value loss, residual component, failed swap, failed revoke), the
+    ///         whole tx reverts and the garden stays connected with its basis untouched.
+    /// @dev Order (SPEC: B4): fee settlement, session-clearing writes, then
+    ///      _disconnectAndRevokeAll. Reverts if any revoke fails (SPEC: B5). Owner-only through
+    ///      IndexFacet. The revokes run after the session state is cleared and after the Index
+    ///      has dropped the garden.
     /// @param steps The unwind swap steps (caller/CRE-supplied; PoolRegistry-resolved, DEX-
     ///        allowlisted, per-swap min-out enforced, batch value-loss capped at 0.5%).
     function _unwindAndDisconnect(SwapStep[] calldata steps) internal {
@@ -472,7 +494,7 @@ abstract contract IndexBase is FeeBase {
         _clearBasis(exitUSDC);
         fs.unwinding = false;
 
-        Index(indexAddress).disconnectGardenFromIndex();
+        _disconnectAndRevokeAll(indexAddress);
 
         emit IIndex.GardenUnwound(address(this), exitUSDC);
         emit IIndex.FeesSettled(address(this), profit, performanceFee, protocolFee, onboarderCut, treasuryTotal);

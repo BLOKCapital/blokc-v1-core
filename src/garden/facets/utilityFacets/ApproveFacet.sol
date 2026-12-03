@@ -3,7 +3,6 @@ pragma solidity ^0.8.31;
 
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import { EnumerableSet } from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import { ApproveStorage } from "src/garden/facets/utilityFacets/ApproveStorage.sol";
 import { Facet } from "src/garden/facets/Facet.sol";
 import { FeeBase } from "src/garden/facets/feeBase/FeeBase.sol";
@@ -46,18 +45,19 @@ error ApproveFacet_ZeroToken();
  *         by connect is not subject to this block (SPEC: B7).
  *
  *         Grants made here are tracked in ApproveStorage so they can be revoked explicitly
- *         (including after a rebalancer rotation) and are cleared automatically on ownership
- *         transfer. Legacy allowances granted by an older facet are not enumerable —
- *         revokeTokens is the migration sweep for those arbitrary spenders.
+ *         (including after a rebalancer rotation) and are cleared automatically on every
+ *         index exit and on ownership transfer. Legacy allowances granted by an older facet
+ *         are not enumerable — revokeTokens is the migration sweep for those arbitrary
+ *         spenders.
  */
 contract ApproveFacet is Facet, FeeBase {
     using SafeERC20 for IERC20;
-    using EnumerableSet for EnumerableSet.AddressSet;
 
     /// @notice Grants max allowance for `tokens` to `spender` from the garden's balances.
     /// @dev Owner-only. Reverts FeeFacet_UnwindRequired during a fee session, and reverts
     ///      unless `spender` is the canonical Rebalancer (SPEC: B7). Each pair is tracked
-    ///      through LibRebalancerApprovals.track and stays tracked through a session (SPEC: B6).
+    ///      through LibRebalancerApprovals.track, stays tracked through a session (SPEC: B6),
+    ///      and is revoked by the next index exit (SPEC: B4).
     /// @param tokens Component token addresses (plus USDC when it is not a component of
     ///               the garden's index — the Rebalancer pulls it separately)
     /// @param spender The contract allowed to pull tokens — the DAO's canonical
@@ -96,7 +96,8 @@ contract ApproveFacet is Facet, FeeBase {
     ///      granted by an older facet. Any non-zero spender can be revoked — unlike
     ///      approveTokens, `spender` is not required to be the canonical rebalancer.
     ///      Revocation only reduces value-egress surface, so it is intentionally not blocked
-    ///      during a fee session.
+    ///      during a fee session. Untracks through LibRebalancerApprovals.untrack, with the
+    ///      same effect as before (SPEC: B7).
     /// @param tokens Token addresses whose allowance to `spender` is zeroed
     /// @param spender The allowance beneficiary to revoke
     function revokeTokens(address[] calldata tokens, address spender) external onlyGardenOwner {
@@ -111,11 +112,7 @@ contract ApproveFacet is Facet, FeeBase {
             // (legacy grants from a previous facet implementation).
             IERC20(token).forceApprove(spender, 0);
 
-            EnumerableSet.AddressSet storage spenders = approvals.spendersByToken[token];
-            spenders.remove(spender);
-            if (spenders.length() == 0) {
-                approvals.approvedTokens.remove(token);
-            }
+            LibRebalancerApprovals.untrack(approvals, token, spender);
         }
     }
 }

@@ -9,10 +9,13 @@ import { IIndex } from "src/garden/facets/indexFacets/IIndex.sol";
 
 /// @title LibRebalancerApprovals
 /// @author BLOK Capital DAO
-/// @notice Grant and record routines for the garden's tracked ERC20 allowances.
-///         IndexBase grants on connect; ApproveFacet reuses the record helper.
+/// @notice Grant, record and revoke-all routines for the garden's tracked ERC20 allowances.
+///         IndexBase grants on connect and revokes on every exit; ApproveFacet reuses the
+///         track/untrack helpers.
 /// @dev Internal functions only, so the code runs inside the calling facet, in the garden's
 ///      storage. Uses the existing ApproveStorage layout as is (SPEC: B9).
+///      Tracked-set invariant kept by every writer (this library and OwnershipBase): a token is
+///      in `approvedTokens` exactly when its `spendersByToken` set is non-empty.
 library LibRebalancerApprovals {
     using SafeERC20 for IERC20;
     using EnumerableSet for EnumerableSet.AddressSet;
@@ -25,6 +28,18 @@ library LibRebalancerApprovals {
     function track(ApproveStorage.Layout storage approvals, address token, address spender) internal {
         approvals.approvedTokens.add(token);
         approvals.spendersByToken[token].add(spender);
+    }
+
+    /// @notice Removes (`token`, `spender`) from the tracked set, and removes `token` once it has
+    ///         no tracked spender left.
+    /// @dev No-op for a pair that is not tracked. No external call.
+    /// @param approvals The garden's ApproveStorage layout
+    /// @param token The token the allowance is on
+    /// @param spender The spender holding the allowance
+    function untrack(ApproveStorage.Layout storage approvals, address token, address spender) internal {
+        EnumerableSet.AddressSet storage spenders = approvals.spendersByToken[token];
+        spenders.remove(spender);
+        if (spenders.length() == 0) approvals.approvedTokens.remove(token);
     }
 
     /// @notice Grants `rebalancer` an allowance of type(uint256).max on every token in `tokens`,
@@ -49,5 +64,57 @@ library LibRebalancerApprovals {
             IERC20(tokens[i]).forceApprove(rebalancer, type(uint256).max);
         }
         emit IIndex.RebalancerApprovalsGranted(rebalancer, tokens);
+    }
+
+    /// @notice Copies every tracked pair to memory, then removes all of them from ApproveStorage.
+    /// @dev Called only from IndexBase on exit, before Index.disconnectGardenFromIndex and before
+    ///      revokeAll (SPEC: B4). Every pair is copied before the first removal, so no
+    ///      EnumerableSet is changed while it is being read. Covers any token and any spender,
+    ///      including an earlier canonical Rebalancer and pairs added by approveTokens
+    ///      (SPEC: B4, B6). Afterwards `approvedTokens` and every copied token's
+    ///      `spendersByToken` set are empty. No external call.
+    /// @return tokens Token of each removed pair, parallel to `spenders` (empty if none tracked)
+    /// @return spenders Spender of each removed pair
+    function untrackAll() internal returns (address[] memory tokens, address[] memory spenders) {
+        ApproveStorage.Layout storage approvals = ApproveStorage.layout();
+        address[] memory trackedTokens = approvals.approvedTokens.values();
+
+        uint256 pairs = 0;
+        for (uint256 i = 0; i < trackedTokens.length; i++) {
+            pairs += approvals.spendersByToken[trackedTokens[i]].length();
+        }
+
+        tokens = new address[](pairs);
+        spenders = new address[](pairs);
+        uint256 next = 0;
+        for (uint256 i = 0; i < trackedTokens.length; i++) {
+            address[] memory tokenSpenders = approvals.spendersByToken[trackedTokens[i]].values();
+            for (uint256 j = 0; j < tokenSpenders.length; j++) {
+                tokens[next] = trackedTokens[i];
+                spenders[next] = tokenSpenders[j];
+                next++;
+            }
+        }
+
+        for (uint256 i = 0; i < pairs; i++) {
+            untrack(approvals, tokens[i], spenders[i]);
+        }
+    }
+
+    /// @notice Sets the allowance of every given (token, spender) pair to 0 and emits one
+    ///         RebalancerApprovalsRevoked, with empty arrays when there is nothing to revoke
+    ///         (SPEC: B4).
+    /// @dev Called only from IndexBase on exit, after untrackAll and after
+    ///      Index.disconnectGardenFromIndex (SPEC: B4). Uses SafeERC20.forceApprove.
+    ///      Reverts, failing the whole exit, if any approve reverts or returns false (SPEC: B5).
+    ///      This is the one place that zeroes allowances on exit, so a later change to "exit
+    ///      continues and the pair stays recorded" stays local to this function (SPEC: B5).
+    /// @param tokens Token of each pair, parallel to `spenders`
+    /// @param spenders Spender of each pair
+    function revokeAll(address[] memory tokens, address[] memory spenders) internal {
+        for (uint256 i = 0; i < tokens.length; i++) {
+            IERC20(tokens[i]).forceApprove(spenders[i], 0);
+        }
+        emit IIndex.RebalancerApprovalsRevoked(tokens, spenders);
     }
 }
