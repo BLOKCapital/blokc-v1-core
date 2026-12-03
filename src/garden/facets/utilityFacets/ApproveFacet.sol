@@ -31,10 +31,12 @@ error ApproveFacet_ZeroToken();
  *
  *         The CumulativeRebalancer pulls component balances out of gardens via
  *         `safeTransferFrom(garden, rebalancer, balance)`, which requires the garden —
- *         as the token holder — to have granted allowance first. The garden grants the
- *         canonical Rebalancer that allowance itself, on every session token, when it
- *         connects to an index (IndexBase, LibRebalancerApprovals). This facet lets the
- *         owner add grants to the canonical Rebalancer outside a fee session.
+ *         as the token holder — to have granted allowance first. When the FacetRegistry
+ *         has published a canonical Rebalancer, the garden grants it that allowance itself,
+ *         on every session token, when it connects to an index (IndexBase,
+ *         LibRebalancerApprovals); otherwise connect grants nothing and emits
+ *         RebalancerApprovalsSkipped (SPEC: B2). This facet lets the owner add grants to the
+ *         canonical Rebalancer outside a fee session.
  *
  *         Installed on INDEX gardens via the FacetRegistry's INDEX module (bumping the
  *         module version), then picked up by each garden's normal two-step upgrade.
@@ -56,8 +58,9 @@ contract ApproveFacet is Facet, FeeBase {
     /// @notice Grants max allowance for `tokens` to `spender` from the garden's balances.
     /// @dev Owner-only. Reverts FeeFacet_UnwindRequired during a fee session, and reverts
     ///      unless `spender` is the canonical Rebalancer (SPEC: B7). Each pair is tracked
-    ///      through LibRebalancerApprovals.track, stays tracked through a session (SPEC: B6),
-    ///      and is revoked by the next index exit (SPEC: B4).
+    ///      through LibRebalancerApprovals.track. Connect neither removes nor changes it
+    ///      (SPEC: B6). The next index exit revokes it (SPEC: B4), unless revokeTokens or an
+    ///      ownership transfer clears it first.
     /// @param tokens Component token addresses (plus USDC when it is not a component of
     ///               the garden's index — the Rebalancer pulls it separately)
     /// @param spender The contract allowed to pull tokens — the DAO's canonical
@@ -96,8 +99,9 @@ contract ApproveFacet is Facet, FeeBase {
     ///      granted by an older facet. Any non-zero spender can be revoked — unlike
     ///      approveTokens, `spender` is not required to be the canonical rebalancer.
     ///      Revocation only reduces value-egress surface, so it is intentionally not blocked
-    ///      during a fee session. Untracks through LibRebalancerApprovals.untrack, with the
-    ///      same effect as before (SPEC: B7).
+    ///      during a fee session. Untracks through LibRebalancerApprovals.untrack: removes the
+    ///      pair, then removes the token from approvedTokens once it has no tracked spender
+    ///      (SPEC: B7).
     /// @param tokens Token addresses whose allowance to `spender` is zeroed
     /// @param spender The allowance beneficiary to revoke
     function revokeTokens(address[] calldata tokens, address spender) external onlyGardenOwner {

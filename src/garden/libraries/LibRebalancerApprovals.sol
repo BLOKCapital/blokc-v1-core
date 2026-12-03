@@ -73,6 +73,11 @@ library LibRebalancerApprovals {
     ///      including an earlier canonical Rebalancer and pairs added by approveTokens
     ///      (SPEC: B4, B6). Afterwards `approvedTokens` and every copied token's
     ///      `spendersByToken` set are empty. No external call.
+    ///      Loop bound (SPEC: B10): pair count = this session's tokens (11 for the largest index
+    ///      today; CHECKS: test_exit_elevenTokens_bothPaths) + pairs added with approveTokens
+    ///      before connect (any token, any earlier canonical Rebalancer). No on-chain cap; the
+    ///      owner controls the extra pairs. If an exit runs out of gas, the owner can shrink the
+    ///      set mid-session with revokeTokens, which is not fee-gated.
     /// @return tokens Token of each removed pair, parallel to `spenders` (empty if none tracked)
     /// @return spenders Spender of each removed pair
     function untrackAll() internal returns (address[] memory tokens, address[] memory spenders) {
@@ -109,6 +114,8 @@ library LibRebalancerApprovals {
     ///      Reverts, failing the whole exit, if any approve reverts or returns false (SPEC: B5).
     ///      This is the one place that zeroes allowances on exit, so a later change to "exit
     ///      continues and the pair stays recorded" stays local to this function (SPEC: B5).
+    ///      Loop bound: one external call per pair from untrackAll, no on-chain cap (see
+    ///      untrackAll, SPEC: B10).
     /// @param tokens Token of each pair, parallel to `spenders`
     /// @param spenders Spender of each pair
     function revokeAll(address[] memory tokens, address[] memory spenders) internal {

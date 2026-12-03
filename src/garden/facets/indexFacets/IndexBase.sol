@@ -182,10 +182,12 @@ error IndexFacet_CircularSwap(address token);
  *      settles fees through the shared layer. The fee session itself (FeeStorage) is tool-agnostic —
  *      future wealth-management modules record and settle their own sessions the same way.
  *
- *      Rebalancer allowances: connectToIndex grants the canonical Rebalancer a type(uint256).max
- *      allowance on every session token (components plus USDC) and tracks each pair in
- *      ApproveStorage (SPEC: B1). Both exits set every tracked allowance to 0 and untrack it
- *      (SPEC: B4). Both go through LibRebalancerApprovals.
+ *      Rebalancer allowances: when the FacetRegistry has published a canonical Rebalancer,
+ *      connectToIndex grants it a type(uint256).max allowance on every session token
+ *      (components plus USDC) and tracks each pair in ApproveStorage (SPEC: B1); otherwise
+ *      connect grants nothing and emits RebalancerApprovalsSkipped (SPEC: B2). Both exits set
+ *      every tracked allowance to 0 and untrack it (SPEC: B4). Both go through
+ *      LibRebalancerApprovals.
  */
 abstract contract IndexBase is FeeBase {
     /// @notice Reads the deployer-configured protocol addresses, reverting loudly if the
@@ -331,7 +333,8 @@ abstract contract IndexBase is FeeBase {
     ///      Index.disconnectGardenFromIndex, then forceApprove(token, spender, 0) per copied pair
     ///      and one RebalancerApprovalsRevoked. Revokes every tracked pair, not only session
     ///      tokens or the current canonical Rebalancer (SPEC: B4, B6). Reverts if any revoke
-    ///      fails (SPEC: B5).
+    ///      fails (SPEC: B5). Loop bound: the tracked pair count, see LibRebalancerApprovals
+    ///      untrackAll (SPEC: B10).
     /// @param indexAddress The index the garden is leaving
     function _disconnectAndRevokeAll(address indexAddress) internal {
         (address[] memory tokens, address[] memory spenders) = LibRebalancerApprovals.untrackAll();
@@ -342,8 +345,7 @@ abstract contract IndexBase is FeeBase {
     /// @notice Resolves the session tokens: the address of every symbol in the index's
     ///         getWeights(), plus IndexStorage.USDC_ADDRESS, each address once.
     /// @dev No symbol is skipped: if the registry's "USDC" address equals USDC_ADDRESS it
-    ///      appears once; if the two differ, both appear. Order: components in getWeights()
-    ///      order, then USDC_ADDRESS unless already present. No on-chain cap: the length is at
+    ///      appears once; if the two differ, both appear. No on-chain cap: the length is at
     ///      most the index's component count plus one (SPEC: B10).
     ///      Reverts if getWeights or getComponentAddress reverts.
     /// @param indexAddress The index being connected
@@ -412,8 +414,12 @@ abstract contract IndexBase is FeeBase {
     ///         whole tx reverts and the garden stays connected with its basis untouched.
     /// @dev Order (SPEC: B4): fee settlement, session-clearing writes, then
     ///      _disconnectAndRevokeAll. Reverts if any revoke fails (SPEC: B5). Owner-only through
-    ///      IndexFacet. The revokes run after the session state is cleared and after the Index
-    ///      has dropped the garden.
+    ///      IndexFacet. The revokes run with neither the OZ nonReentrant lock nor
+    ///      FeeStorage.unwinding held. A token calling back during its approve cannot change the
+    ///      outcome: owner-only functions revert for it, and the Garden is already disconnected
+    ///      and dropped by the Index, so every non-owner entry point (rebalanceIntent,
+    ///      rebalance, upgrade, DEX swaps) reverts and the Rebalancer no longer pulls from it
+    ///      (SPEC: B8).
     /// @param steps The unwind swap steps (caller/CRE-supplied; PoolRegistry-resolved, DEX-
     ///        allowlisted, per-swap min-out enforced, batch value-loss capped at 0.5%).
     function _unwindAndDisconnect(SwapStep[] calldata steps) internal {
