@@ -6,10 +6,11 @@ import { LibStorageSlot } from "../../libraries/LibStorageSlot.sol";
 
 /// @title ApproveStorage
 /// @author BLOK Capital DAO
-/// @notice Diamond storage for allowances granted through ApproveFacet
-/// @dev Tracks every token/spender pair so revokeTokens can enumerate grants and ownership
-///      transfers can clear them. Never reorder or retype existing fields — append only, and
-///      bump STORAGE_LAYOUT_VERSION.
+/// @notice Diamond storage for the garden's tracked allowances: grants made by
+///         ApproveFacet.approveTokens and the canonical Rebalancer grants made on index connect
+/// @dev Tracks every token/spender pair so revokeTokens can enumerate grants, and index exits
+///      and ownership transfers can clear them. Never reorder or retype existing fields —
+///      append only, and bump STORAGE_LAYOUT_VERSION.
 library ApproveStorage {
     /// @notice Layout for the ApproveStorage
     uint256 internal constant STORAGE_LAYOUT_VERSION = 1;

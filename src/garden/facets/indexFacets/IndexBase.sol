@@ -32,6 +32,7 @@ import { IFeeRegistry } from "src/interfaces/IFeeRegistry.sol";
 import { ITreasuryRegistry } from "src/interfaces/ITreasuryRegistry.sol";
 import { IOnboarderRegistry } from "src/interfaces/IOnboarderRegistry.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
+import { LibRebalancerApprovals } from "src/garden/libraries/LibRebalancerApprovals.sol";
 
 // ============================================================================
 // Errors
@@ -180,6 +181,13 @@ error IndexFacet_CircularSwap(address token);
  *      connectToIndex records the fee basis; unwindAndDisconnect sells all components to USDC and
  *      settles fees through the shared layer. The fee session itself (FeeStorage) is tool-agnostic —
  *      future wealth-management modules record and settle their own sessions the same way.
+ *
+ *      Rebalancer allowances: when the FacetRegistry has published a canonical Rebalancer,
+ *      connectToIndex grants it a type(uint256).max allowance on every session token
+ *      (components plus USDC) and tracks each pair in ApproveStorage (SPEC: B1); otherwise
+ *      connect grants nothing and emits RebalancerApprovalsSkipped (SPEC: B2). Both exits set
+ *      every tracked allowance to 0 and untrack it (SPEC: B4). Both go through
+ *      LibRebalancerApprovals.
  */
 abstract contract IndexBase is FeeBase {
     /// @notice Reads the deployer-configured protocol addresses, reverting loudly if the
@@ -249,18 +257,26 @@ abstract contract IndexBase is FeeBase {
     }
 
     /// @notice Connects the garden to an index for automated rebalancing (no onboarder bound).
+    /// @dev Runs the same body as the onboarder overload, including the Rebalancer grant
+    ///      (SPEC: B1).
     /// @param indexAddress The address of the index contract to connect to.
     function _connectToIndex(address indexAddress) internal {
         _connectToIndex(indexAddress, address(0));
     }
 
-    /// @notice Connects the garden to an index, records the fee basis, and binds the onboarder.
+    /// @notice Connects the garden to an index, records the fee basis, binds the onboarder, and
+    ///         grants the canonical Rebalancer its allowance on every session token.
+    /// @dev Order (SPEC: B1): index address and connected flag, then the fee basis, then the
+    ///      tracked pairs and ApproveStorage version, then every token approve, then
+    ///      Index.connectGardenToIndex. The grant is skipped when no canonical Rebalancer is
+    ///      published (SPEC: B2). Reverts, and the whole connect with it, if any approve fails
+    ///      (SPEC: B3). Owner-only and nonReentrant through IndexFacet.
     /// @param indexAddress The address of the index contract to connect to.
     /// @param onboarder The onboarder to bind for this session (address(0) = none). Must be
     ///        allowlisted in the OnboarderRegistry — this is what prevents an investor writing
     ///        arbitrary addresses (including their own) in as onboarder.
     function _connectToIndex(address indexAddress, address onboarder) internal {
-        (address indexFactory,,) = _protocolAddresses();
+        (address indexFactory, address componentRegistry,) = _protocolAddresses();
         if (!IndexFactory(indexFactory).isIndexRegistered(indexAddress)) {
             revert IndexFacet_IndexNotRegistered(indexAddress);
         }
@@ -287,13 +303,92 @@ abstract contract IndexBase is FeeBase {
         // stays legacy — basisRecorded stays false — and exits fee-free via disconnectFromIndex)
         _recordBasis(indexAddress, onboarder);
 
+        _grantRebalancerApprovals(indexAddress, IndexComponentRegistry(componentRegistry));
+
         Index(indexAddress).connectGardenToIndex();
         emit IIndex.IndexConnected(indexAddress);
     }
 
-    /// @notice Disconnects the garden from its currently connected index. Feeable sessions
-    ///         (with a recorded basis) must exit through unwindAndDisconnect — this legacy
-    ///         fee-free path exists only for sessions recorded before the fee layer existed.
+    /// @notice Grants the canonical Rebalancer a type(uint256).max allowance on every session
+    ///         token and tracks each pair, or emits RebalancerApprovalsSkipped when none is
+    ///         published.
+    /// @dev Called only from _connectToIndex, after the fee basis is recorded and before
+    ///      Index.connectGardenToIndex (SPEC: B1). With no canonical Rebalancer it makes no
+    ///      approve call and does not write ApproveStorage (SPEC: B2). Not subject to the
+    ///      fee-session block (SPEC: B7). Reverts if any approve fails (SPEC: B3).
+    /// @param indexAddress The index being connected
+    /// @param componentRegistry The garden's configured component registry
+    function _grantRebalancerApprovals(address indexAddress, IndexComponentRegistry componentRegistry) internal {
+        address rebalancer = IFacetRegistry(LibDiamond.layout().facetRegistry).getCanonicalRebalancer();
+        if (rebalancer == address(0)) {
+            emit IIndex.RebalancerApprovalsSkipped(indexAddress);
+            return;
+        }
+        LibRebalancerApprovals.grantAll(rebalancer, _sessionTokens(indexAddress, componentRegistry));
+    }
+
+    /// @notice Detaches the garden from `indexAddress` and sets every tracked allowance to 0.
+    /// @dev Called only from the two exits, after their session-clearing writes. Order
+    ///      (SPEC: B4): untrack every pair (copied to memory first), then
+    ///      Index.disconnectGardenFromIndex, then forceApprove(token, spender, 0) per copied pair
+    ///      and one RebalancerApprovalsRevoked. Revokes every tracked pair, not only session
+    ///      tokens or the current canonical Rebalancer (SPEC: B4, B6). Reverts if any revoke
+    ///      fails (SPEC: B5). Loop bound: the tracked pair count, see LibRebalancerApprovals
+    ///      untrackAll (SPEC: B10).
+    /// @param indexAddress The index the garden is leaving
+    function _disconnectAndRevokeAll(address indexAddress) internal {
+        (address[] memory tokens, address[] memory spenders) = LibRebalancerApprovals.untrackAll();
+        Index(indexAddress).disconnectGardenFromIndex();
+        LibRebalancerApprovals.revokeAll(tokens, spenders);
+    }
+
+    /// @notice Resolves the session tokens: the address of every symbol in the index's
+    ///         getWeights(), plus IndexStorage.USDC_ADDRESS, each address once.
+    /// @dev No symbol is skipped: if the registry's "USDC" address equals USDC_ADDRESS it
+    ///      appears once; if the two differ, both appear. No on-chain cap: the length is at
+    ///      most the index's component count plus one (SPEC: B10).
+    ///      Reverts if getWeights or getComponentAddress reverts.
+    /// @param indexAddress The index being connected
+    /// @param componentRegistry The garden's configured component registry
+    /// @return tokens The deduplicated session tokens
+    function _sessionTokens(
+        address indexAddress,
+        IndexComponentRegistry componentRegistry
+    )
+        internal
+        view
+        returns (address[] memory tokens)
+    {
+        (bytes32[] memory symbols,) = Index(indexAddress).getWeights();
+        address[] memory found = new address[](symbols.length + 1);
+        uint256 count = 0;
+        for (uint256 i = 0; i <= symbols.length; i++) {
+            address token =
+                i < symbols.length ? componentRegistry.getComponentAddress(symbols[i]) : IndexStorage.USDC_ADDRESS;
+            bool seen = false;
+            for (uint256 j = 0; j < count; j++) {
+                if (found[j] == token) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                found[count] = token;
+                count++;
+            }
+        }
+        tokens = new address[](count);
+        for (uint256 i = 0; i < count; i++) {
+            tokens[i] = found[i];
+        }
+    }
+
+    /// @notice Disconnects the garden from its currently connected index and revokes every
+    ///         tracked allowance. Feeable sessions (with a recorded basis) must exit through
+    ///         unwindAndDisconnect — this legacy fee-free path exists only for sessions recorded
+    ///         before the fee layer existed.
+    /// @dev Order (SPEC: B4): session-clearing writes, then _disconnectAndRevokeAll. Reverts if
+    ///      any revoke fails (SPEC: B5). Owner-only and nonReentrant through IndexFacet.
     function _disconnectFromIndex() internal {
         IndexStorage.Layout storage s = IndexStorage.layout();
         address indexAddress = s.indexAddress;
@@ -308,15 +403,23 @@ abstract contract IndexBase is FeeBase {
         s.indexAddress = address(0);
         LibDiamond.layout().isConnectedToIndex = false;
 
-        Index(indexAddress).disconnectGardenFromIndex();
+        _disconnectAndRevokeAll(indexAddress);
         emit IIndex.IndexDisconnected(indexAddress);
     }
 
     /// @notice Unwinds every non-USDC index component to USDC, settles the fee session
     ///         (performance/protocol fees + onboarder cut), and disconnects the garden — atomic
-    ///         from the investor's point of view. If any stage aborts (value loss, residual
-    ///         component, failed swap), the whole tx reverts and the garden stays connected with
-    ///         its basis untouched.
+    ///         from the investor's point of view, then revokes every tracked allowance. If any
+    ///         stage aborts (value loss, residual component, failed swap, failed revoke), the
+    ///         whole tx reverts and the garden stays connected with its basis untouched.
+    /// @dev Order (SPEC: B4): fee settlement, session-clearing writes, then
+    ///      _disconnectAndRevokeAll. Reverts if any revoke fails (SPEC: B5). Owner-only through
+    ///      IndexFacet. The revokes run with neither the OZ nonReentrant lock nor
+    ///      FeeStorage.unwinding held. A token calling back during its approve cannot change the
+    ///      outcome: owner-only functions revert for it, and the Garden is already disconnected
+    ///      and dropped by the Index, so every non-owner entry point (rebalanceIntent,
+    ///      rebalance, upgrade, DEX swaps) reverts and the Rebalancer no longer pulls from it
+    ///      (SPEC: B8).
     /// @param steps The unwind swap steps (caller/CRE-supplied; PoolRegistry-resolved, DEX-
     ///        allowlisted, per-swap min-out enforced, batch value-loss capped at 0.5%).
     function _unwindAndDisconnect(SwapStep[] calldata steps) internal {
@@ -397,7 +500,7 @@ abstract contract IndexBase is FeeBase {
         _clearBasis(exitUSDC);
         fs.unwinding = false;
 
-        Index(indexAddress).disconnectGardenFromIndex();
+        _disconnectAndRevokeAll(indexAddress);
 
         emit IIndex.GardenUnwound(address(this), exitUSDC);
         emit IIndex.FeesSettled(address(this), profit, performanceFee, protocolFee, onboarderCut, treasuryTotal);

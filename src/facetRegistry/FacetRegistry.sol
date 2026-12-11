@@ -339,7 +339,8 @@ contract FacetRegistry is IFacetRegistry, Ownable {
     }
 
     /// @notice Returns the DAO's canonical rebalancer (zero until first published —
-    ///         approveTokens fails closed while unset)
+    ///         approveTokens fails closed while unset; connectToIndex still connects but
+    ///         grants nothing)
     function getCanonicalRebalancer() external view returns (address) {
         return _canonicalRebalancer;
     }
