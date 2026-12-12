@@ -2,11 +2,11 @@
 
 | Item | Value |
 |---|---|
-| Source review | [`docs/AUDIT_REPORT_REVIEW.md`](./AUDIT_REPORT_REVIEW.md) |
+| Source review | Vinay OnChain Audits, v1 Core Security Assessment, draft v0.1 (16 Oct 2026) |
 | Audited commit | `200c711` |
 | Baseline before this remediation | `4af5d77` |
-| Branch | `feat/fees-performance-protocol-onboarder` |
-| Remediation date | 26 October 2026 |
+| Branch | First round merged to `main` via PR #78 (`3253c26`); C01/I04 completion on `audit/c01-complete` |
+| Remediation date | 26 October 2026; C01 and I04 completed 13 December 2026 |
 | Scope | The open/partial findings called out in the review's prioritised action list |
 
 This document records the implementation status of the findings that remained open or
@@ -20,7 +20,7 @@ point-in-time snapshot of `4af5d77`.
 
 | ID | Review status at `4af5d77` | Status after remediation | Commit |
 |---|---|---|---|
-| C01 | Partial | **Addressed with accepted residual** — per-step hop cap, path-shape checks, pool dedup, circular-swap rejection | `17a31bb` |
+| C01 | Partial | **Addressed** — per-step hop cap, path-shape checks, circular-swap rejection; on public rebalance: each pool once per rebalance, step cap (2 × intent tokens), per-step oracle fair-value floor | `17a31bb`, `2cf0af4`, `e3b297f`, `8bb88cf` |
 | C02 | Addressed for new gardens | **Addressed (hardened)** — tracked approvals, `revokeTokens`, transfer-time clearing, layout-version validation | `3879c0d`, `7cc51fe` |
 | M04 | Open | **Addressed** — `INACTIVE` halts `cumulativeRebalance` | `64aa35d` |
 | M05 | Open | **Addressed** — empty step sets revert before any state change | `17a31bb` |
@@ -28,12 +28,12 @@ point-in-time snapshot of `4af5d77`.
 | L03 | Open | **Addressed** — live owner getters + ownership-indexed views | `bc5a6bf` |
 | I02 | Open | **Addressed** — registration rejects non-8-decimal feeds | `bc5a6bf` |
 | I03 | Open | **Addressed and fork-validated** — Camelot exact-output ABI/path and Algebra fee/TWAP reads corrected | `b45afa5`, `705338c` |
-| I04 | Open | **Addressed in code** — Uniswap V3 exact-output path reversed | `b45afa5` |
+| I04 | Open | **Addressed and fork-validated** — Uniswap V3 exact-output path reversed; single- and multi-hop exact-output swaps pass against the live Uniswap V3 router on an Arbitrum fork | `b45afa5`, `f9cb561` |
 | L01 | Addressed, liveness trade-off | **Policy accepted and documented** — exit freeze during stale feeds | this document + `docs/OPERATIONAL_RUNBOOK.md` |
 
 At the baseline the review counted 10 addressed, 1 partial, and 7 open. After
-this remediation, all 18 findings are either addressed or have an explicitly
-documented residual/policy decision; no finding is silently marked closed.
+this remediation, all 18 findings are addressed; L01 is an explicitly documented
+liveness policy. No finding is silently marked closed.
 Findings already addressed at `4af5d77` (H01, H02, H03, H04, M01, M02, M03, I01)
 were not changed except where a shared code path required it.
 
@@ -60,25 +60,30 @@ declared notional and block the direct `A → B → A` round trip.
 pools, circular endpoints, malformed path lengths, and the existing turnover-cap
 cases.
 
-**Accepted residual.**
+**Completion (13 December 2026, `2cf0af4`, comments `e3b297f`, `8bb88cf`).** The
+residual accepted on 26 October is closed. The public `rebalance(steps)` path now also
+enforces:
 
-- The number of steps in one rebalance is still unbounded. Each step's declared
-  input is charged against the cumulative turnover cap, so splitting a capped
-  notional across more steps does not increase the maximum fee leakage per unit of
-  notional beyond the 4-hop allowance; it does increase gas and the number of
-  fee-paying events for the same total notional.
-- Pool uniqueness is enforced only within a step; the same pool may appear in
-  different steps, but each appearance is charged against the cumulative cap.
-- The cap remains notional-per-step, not notional-per-hop. With a 4-hop step the
-  worst-case fee leakage per unit of charged notional is roughly four pool fees.
-- Empty unwind step arrays are still permitted. `unwindAndDisconnect` then relies
-  on its residue check, which reverts if any non-USDC component remains.
+- **Each pool at most once per rebalance**, across all hops of all steps
+  (`IndexFacet_DuplicatePool`).
+- **At most 2 × the intent's token count of steps** (`IndexFacet_TooManySteps`).
+- **Per-step fair value.** Each step must return at least 99.45% (55 bps = 0.3% fee +
+  0.25% slippage allowance) of the value it actually spent, both sides measured by
+  balance change and priced at the rebalance's cached oracle prices, rounded against
+  the caller (`IndexFacet_StepBelowFairValue`). The caller's own `amountOut` can only
+  tighten this. A caller can no longer route through bad pools or sandwich their own
+  rebalance step by step; the final 0.5% value-loss guard remains as the outer bound.
 
-This residual is a deliberate trade-off: per-hop notional accounting would require
-changing the swap-instruction semantics and every DEX facet, and the daily
-value-loss guard already reverts rather than realising a loss above
-`MAX_VALUE_LOSS_BPS`. It should be revisited if the turnover margin or the daily
-guard is widened.
+The owner-only `unwindAndDisconnect` is deliberately unchanged: honest sell-to-USDC
+routes share hub pools, and no third party can call it. Empty unwind step arrays are
+still permitted; `unwindAndDisconnect` then relies on its residue check, which reverts
+if any non-USDC component remains.
+
+**Completion tests.** `test/IndexFacets/unit/IndexFacetC01Completion.t.sol` (pool reuse
+across steps including a later hop, step-cap boundary, fair-value boundaries, exact-output
+real spend, USDC legs, rounding direction, unwind unchanged) and
+`test_rebalance_turnoverCap_countsBothSidesOfGap` (the turnover cap is about 3× the
+one-way trade between two components and about 1.5× for a trade against USDC).
 
 ### C02 — Former owner allowance survives ownership transfer
 
@@ -215,10 +220,11 @@ paths in reverse (`tokenN, feeN-1, …, token0`). Exact-input encoding is unchan
 **Tests.** `test/garden/utilityFacets/arbitrumOne/uniswapV3/UniswapV3PathEncoding.t.sol`
 and the Ethereum equivalent assert the reversed encoding.
 
-**Residual.** I04 is validated by deterministic ABI/encoding tests only. No live
-fork swap against the deployed Uniswap routers was run in this remediation. Run
-the existing fork suites with an RPC endpoint before enabling exact-output routes
-in production.
+**Fork validation (13 December 2026, `f9cb561`).**
+`test/garden/utilityFacets/arbitrumOne/fork/DexFacetFork.t.sol` now runs real Uniswap V3
+exact-output swaps on an Arbitrum One fork: single-hop and multi-hop (USDC → WETH → ARB),
+each receiving exactly the requested output within the maximum input, plus too-low-maximum
+reverts for both. Pools come from the Uniswap factory and expected values from live quotes.
 
 ### L01 — Stale-feed liveness policy
 
@@ -310,11 +316,10 @@ bash test/check_storage_registry.sh
 
 | Risk | Status | Owner / trigger |
 |---|---|---|
-| C01 step-count and cross-step pool reuse residual | Accepted | Revisit if turnover margin or daily loss guard changes |
-| C02 legacy allowances not enumerable | Migration action | Deployment/upgrade runbook |
+| C02 legacy allowances not enumerable | Not applicable | No Gardens exist; V1 launches as a fresh deployment |
 | L01 exit freeze during stale feeds | Accepted policy | Operations runbook |
-| I03/I04 not fork-tested | I03 exact-output/quote fork-validated; I04 still unit-only | Pre-enablement Uniswap fork run |
-| L02 already-bricked gardens cannot be repaired on-chain | Pre-deployment only | Deployment gate |
+| I03/I04 fork validation | Both fork-validated | — |
+| L02 already-bricked gardens cannot be repaired on-chain | Not applicable | No Gardens exist; V1 launches as a fresh deployment |
 | DAO key / timelock centralisation (review §4.4) | Out of scope of this remediation | Governance deployment |
 
 ---
@@ -323,11 +328,11 @@ bash test/check_storage_registry.sh
 
 | Priority | Action | Status |
 |---|---|---|
-| P0 | Re-test C01 with nonzero gap and long multi-hop path; add per-hop accounting or hop/pool cap | **Closed with accepted residual** — hop cap, pool dedup, circular rejection; tests added |
+| P0 | Re-test C01 with nonzero gap and long multi-hop path; add per-hop accounting or hop/pool cap | **Closed** — hop cap, circular rejection, pool once per rebalance, step cap, per-step fair value; tests added |
 | P0 | Fix M04 and M05 | **Closed** |
 | P0 | Fix L02 before deployment | **Closed** |
 | P1 | Add `revokeTokens` and clear allowances on `transferOwnership` | **Closed** |
 | P1 | Fix L03 and I02 | **Closed** |
 | P2 | Decide the L01 liveness policy and document it | **Closed** — option (a) accepted and documented |
-| P2 | Fix I03/I04 before enabling exact-output | **I03 closed and fork-validated; I04 code closed** — Uniswap fork verification remains |
+| P2 | Fix I03/I04 before enabling exact-output | **Closed** — I03 and I04 both fork-validated |
 | P2 | Request a retest addendum and a PoC repository link | External action; not a code change |
