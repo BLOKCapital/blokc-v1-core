@@ -90,7 +90,9 @@ error IndexFacet_OracleSnapshotMismatch();
 error IndexFacet_SwapTokenNotAllowed(address token);
 
 /// @notice Thrown when a rebalance's cumulative declared input value exceeds the turnover
-///         cap: 1.5x the weight gap summed over both sides, about 3x the one-way trade
+///         cap: 1.5 x the sum of |current - target| over the intent symbols. A trade between
+///         two components counts on both sides (cap about 3x the trade); a trade against the
+///         USDC deposit, which is not an intent symbol, counts once (cap 1.5x the trade)
 ///         (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap)
 /// @param turnover The cumulative declared input value (USD 8 decimals)
 /// @param cap The turnover cap (USD 8 decimals)
@@ -151,8 +153,9 @@ error IndexFacet_InvalidSwapPath();
 /// @param maxHops The maximum allowed hops per step
 error IndexFacet_TooManyHops(uint256 hops, uint256 maxHops);
 
-/// @notice Thrown when a swap step names the same pool more than once — repeated pools can
-///         round-trip the same notional while paying a fee per hop
+/// @notice Thrown when a swap step names the same pool more than once, or (public rebalance
+///         only, SPEC: C1) when a pool already used by an earlier step of the same rebalance is
+///         named again — repeated pools can round-trip the same notional while paying a fee per hop
 /// @param pool The duplicated pool address
 error IndexFacet_DuplicatePool(address pool);
 
@@ -524,8 +527,9 @@ abstract contract IndexBase is FeeBase {
 
         uint256 valueBefore = _calculateTotalValue(componentRegistry, cachedPrices);
 
-        // Endpoints restricted to intent symbols + USDC; declared input capped at 1.5x the
-        // weight gap summed over both sides, about 3x the one-way trade.
+        // Endpoints restricted to intent symbols + USDC; declared input capped at 1.5 x the sum
+        // of |current - target| over the intent symbols: about 3x a component-to-component
+        // trade, 1.5x a trade against the USDC deposit (not an intent symbol).
         // CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap
         (address[] memory allowedTokens, uint256[] memory allowedPrices) =
             _allowedEndpoints(componentRegistry, s.pendingIntent.symbols, cachedPrices);
@@ -552,9 +556,10 @@ abstract contract IndexBase is FeeBase {
         emit IIndex.RebalanceCompleted(address(this), s.indexAddress, block.timestamp, nextRebalanceTimestamp);
     }
 
-    /// @dev 1.5x margin over the weight gap. The gap is summed over both sides (sold excess
-    ///      plus bought deficit), so the cap is about 3x the one-way trade
-    ///      (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap). Covers per-leg fees,
+    /// @dev 1.5x margin over the weight gap, the sum of |current - target| over the intent
+    ///      symbols. A trade between two components counts on both sides (cap about 3x the
+    ///      trade); a trade against the USDC deposit, which is not an intent symbol, counts once
+    ///      (cap 1.5x the trade) (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap). Covers per-leg fees,
     ///      intent-to-execution drift, and partial-fill sizing. A false rejection is retryable after
     ///      INTENT_INTERVAL — it costs gas, not liveness.
     uint256 internal constant TURNOVER_MARGIN_NUM = 15_000;
@@ -573,7 +578,8 @@ abstract contract IndexBase is FeeBase {
 
     /// @dev Per-step fair-value tolerance for the public rebalance: 55 bps = 0.3% pool fee +
     ///      0.25% slippage (SPEC: C3; CHECKS: test_C3_halfPercentBelowFair_passes,
-    ///      test_C3_onePercentBelowFair_reverts).
+    ///      test_C3_onePercentBelowFair_reverts, test_C3_usdcLeg_exactlyAtMinimum_passes,
+    ///      test_C3_usdcLeg_belowMinimumByOneUnit_reverts).
     uint256 internal constant STEP_FAIR_VALUE_TOLERANCE_BPS = 55;
 
     /// @notice Execute swap steps through the DEX facets with endpoint and turnover
@@ -692,8 +698,9 @@ abstract contract IndexBase is FeeBase {
     ///         beyond STEP_FAIR_VALUE_TOLERANCE_BPS (SPEC: C3).
     /// @dev Spend is the input balance drop over the step, so exact-output steps are valued by
     ///      what they really spent (CHECKS: test_C3_exactOutputOverspend_measuredByRealSpend).
-    ///      A step whose input balance does not drop counts as spending 0; a step that spends
-    ///      nothing can only gain value, so it cannot drain the Garden. Rounds against the
+    ///      A step whose input balance does not drop counts as spending 0 and passes C3; it is
+    ///      still charged its declared input against the turnover cap and is covered by the
+    ///      final MAX_VALUE_LOSS_BPS check. Rounds against the
     ///      caller: spend and the required minimum round up, value received rounds down.
     ///      Requires valueReceived >= valueSpent * (10_000 - STEP_FAIR_VALUE_TOLERANCE_BPS) / 10_000.
     ///      Only `_executeSwapSteps` calls it, and only for the public rebalance.
@@ -774,9 +781,10 @@ abstract contract IndexBase is FeeBase {
 
     /// @dev Turnover cap for a rebalance: 1.5x the weight gap between the stored intent's
     ///      target values and the current balances, priced with the same cached snapshot
-    ///      the value guard uses. The gap sums |current - target| over every symbol, so both
-    ///      sides of a trade count and the cap is about 3x the one-way trade
-    ///      (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap).
+    ///      the value guard uses. The gap sums |current - target| over the intent symbols only.
+    ///      A trade between two components counts on both sides (cap about 3x the trade); a
+    ///      trade against the USDC deposit, which is not an intent symbol, counts once (cap
+    ///      1.5x the trade) (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap).
     function _rebalanceTurnoverCapUsd8(
         IndexComponentRegistry componentRegistry,
         uint256[] memory cachedPrices

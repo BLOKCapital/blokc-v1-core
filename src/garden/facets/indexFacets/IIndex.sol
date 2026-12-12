@@ -161,6 +161,11 @@ interface IIndex {
     /// @dev Can be called by anyone (permissionless).
     ///      Each SwapStep contains a dexId (resolved to a selector on-chain via PoolRegistry)
     ///      and a universal SwapInstruction with tokens, pools, and amounts.
+    ///      Reverts IndexFacet_TooManySteps (steps > 2 x intent symbols; CHECKS:
+    ///      test_C2_oneMoreThanLimit_reverts), IndexFacet_DuplicatePool (a pool reused anywhere
+    ///      in the call; CHECKS: test_C1_reusedPoolAcrossSteps_reverts) and
+    ///      IndexFacet_StepBelowFairValue (a step more than 55 bps below oracle value; CHECKS:
+    ///      test_C3_usdcLeg_belowMinimumByOneUnit_reverts).
     /// @param steps Array of swap steps from the caller
     function rebalance(SwapStep[] calldata steps) external;
 
