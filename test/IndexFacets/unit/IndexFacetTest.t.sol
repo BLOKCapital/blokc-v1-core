@@ -1447,6 +1447,7 @@ contract MockERC20 is IERC20, IERC20Metadata {
             SwapStep[] memory steps = new SwapStep[](2);
             steps[0] = _buildStep(keccak256("TEST_DEX"), address(wbtc), address(weth), 0, 0);
             steps[1] = _buildStep(keccak256("TEST_DEX"), address(weth), address(wbtc), 0, 0);
+            steps[1].instruction.pools[0] = address(0x1); // distinct pool: C1 allows each pool once per rebalance
             h.rebalance(steps);
             assertFalse(h.hasPendingIntent());
         }
@@ -1726,6 +1727,34 @@ contract MockERC20 is IERC20, IERC20Metadata {
             SwapStep[] memory steps = new SwapStep[](1);
             steps[0] = _step(address(wbtc), IndexStorage.USDC_ADDRESS, 83_333_333); // $5000 declared vs $750 cap
             vm.expectRevert(); // TurnoverCapExceeded(turnover, cap) — args derived from snapshot rounding
+            h.rebalance(steps);
+        }
+
+        function test_rebalance_turnoverCap_countsBothSidesOfGap() public {
+            // Closed rebalance: WBTC is $600 over target and WETH $600 under. The cap sums the
+            // gap on BOTH sides: 1.5 x ($600 + $600) = $1800 = 3 x the $600 one-way trade.
+            _goToTarget();
+            _connect();
+            _createIntent();
+            h.setTokenBalance(address(wbtc), 6_666_667 + 1_000_000); // +$600 (1_000_000 sat * 60000e8 / 1e8)
+            h.setTokenBalance(address(weth), 2e18 - 0.2e18); // -$600
+
+            // $1800 + 36_000 (the intent's 6_666_667 sat target rounds $0.00024 off the exact 40%)
+            uint256 cap = 180_000_036_000;
+
+            // Declared $1799.9994 (2_999_999 sat), just under 3x: the cap check passes. The
+            // no-op swap then fails the final target check, proving execution got past the cap.
+            address[] memory pools = new address[](1);
+            pools[0] = address(0x9001);
+            SwapStep[] memory steps = new SwapStep[](1);
+            steps[0] = _stepWithPools(address(wbtc), IndexStorage.USDC_ADDRESS, 2_999_999, pools);
+            (bool ok, bytes memory ret) = address(h).call(abi.encodeCall(h.rebalance, (steps)));
+            assertFalse(ok);
+            assertEq(bytes4(ret), IndexFacet_BalanceOutsideThreshold.selector);
+
+            // Declared $1800.0006 (3_000_001 sat), just over 3x: TurnoverCapExceeded
+            steps[0] = _stepWithPools(address(wbtc), IndexStorage.USDC_ADDRESS, 3_000_001, pools);
+            vm.expectRevert(abi.encodeWithSelector(IndexFacet_TurnoverCapExceeded.selector, 180_000_060_000, cap));
             h.rebalance(steps);
         }
 
