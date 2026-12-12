@@ -567,13 +567,13 @@ abstract contract IndexBase is FeeBase {
     uint256 internal constant MAX_HOPS_PER_STEP = 4;
 
     /// @dev Public rebalance step limit per intent symbol: at most 2 x symbols.length steps
-    ///      (SPEC: C2; CHECKS: test_rebalance_C2_exactlyMaxStepsPasses,
-    ///      test_rebalance_C2_oneOverMaxStepsReverts).
+    ///      (SPEC: C2; CHECKS: test_C2_exactlyTwoPerToken_ok,
+    ///      test_C2_oneMoreThanLimit_reverts).
     uint256 internal constant MAX_STEPS_PER_TOKEN = 2;
 
     /// @dev Per-step fair-value tolerance for the public rebalance: 55 bps = 0.3% pool fee +
-    ///      0.25% slippage (SPEC: C3; CHECKS: test_rebalance_C3_halfPercentBelowFairPasses,
-    ///      test_rebalance_C3_onePercentBelowFairReverts).
+    ///      0.25% slippage (SPEC: C3; CHECKS: test_C3_halfPercentBelowFair_passes,
+    ///      test_C3_onePercentBelowFair_reverts).
     uint256 internal constant STEP_FAIR_VALUE_TOLERANCE_BPS = 55;
 
     /// @notice Execute swap steps through the DEX facets with endpoint and turnover
@@ -691,8 +691,9 @@ abstract contract IndexBase is FeeBase {
     /// @notice Reverts when a public rebalance step returns less oracle value than it spent,
     ///         beyond STEP_FAIR_VALUE_TOLERANCE_BPS (SPEC: C3).
     /// @dev Spend is the input balance drop over the step, so exact-output steps are valued by
-    ///      what they really spent (CHECKS: test_rebalance_C3_exactOutputOverspendMeasured).
-    ///      A step whose input balance does not drop counts as spending 0. Rounds against the
+    ///      what they really spent (CHECKS: test_C3_exactOutputOverspend_measuredByRealSpend).
+    ///      A step whose input balance does not drop counts as spending 0; a step that spends
+    ///      nothing can only gain value, so it cannot drain the Garden. Rounds against the
     ///      caller: spend and the required minimum round up, value received rounds down.
     ///      Requires valueReceived >= valueSpent * (10_000 - STEP_FAIR_VALUE_TOLERANCE_BPS) / 10_000.
     ///      Only `_executeSwapSteps` calls it, and only for the public rebalance.
