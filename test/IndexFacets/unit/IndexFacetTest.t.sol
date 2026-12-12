@@ -1731,30 +1731,51 @@ contract MockERC20 is IERC20, IERC20Metadata {
         }
 
         function test_rebalance_turnoverCap_countsBothSidesOfGap() public {
-            // Closed rebalance: WBTC is $600 over target and WETH $600 under. The cap sums the
-            // gap on BOTH sides: 1.5 x ($600 + $600) = $1800 = 3 x the $600 one-way trade.
+            // Cap = 1.5 x sum(|current - target|) over the intent symbols (WETH, WBTC); USDC is
+            // not an intent symbol, so a trade against USDC counts once and a trade between two
+            // components counts on both sides.
             _goToTarget();
             _connect();
             _createIntent();
-            h.setTokenBalance(address(wbtc), 6_666_667 + 1_000_000); // +$600 (1_000_000 sat * 60000e8 / 1e8)
-            h.setTokenBalance(address(weth), 2e18 - 0.2e18); // -$600
-
-            // $1800 + 36_000 (the intent's 6_666_667 sat target rounds $0.00024 off the exact 40%)
-            uint256 cap = 180_000_036_000;
-
-            // Declared $1799.9994 (2_999_999 sat), just under 3x: the cap check passes. The
-            // no-op swap then fails the final target check, proving execution got past the cap.
             address[] memory pools = new address[](1);
             pools[0] = address(0x9001);
             SwapStep[] memory steps = new SwapStep[](1);
-            steps[0] = _stepWithPools(address(wbtc), IndexStorage.USDC_ADDRESS, 2_999_999, pools);
+
+            // (a) component -> component: WBTC is $600 over and WETH $600 under, so the gap sums
+            // to $1200 and the cap is $1800 = 3 x the $600 trade. The intent's 6_666_667 sat
+            // target rounds 12_000 off the exact 40% on each side, hence the extra 36_000.
+            uint256 snapshot = vm.snapshotState();
+            h.setTokenBalance(address(wbtc), 6_666_667 + 1_000_000); // +$600 (1_000_000 sat * 60000)
+            h.setTokenBalance(address(weth), 2e18 - 0.2e18); // -$600
+            uint256 capBoth = 180_000_036_000;
+
+            // 2_999_999 sat = $1799.9994: under the cap. The no-op swap then fails the final
+            // target check, which proves execution got past the cap.
+            steps[0] = _stepWithPools(address(wbtc), address(weth), 2_999_999, pools);
             (bool ok, bytes memory ret) = address(h).call(abi.encodeCall(h.rebalance, (steps)));
             assertFalse(ok);
             assertEq(bytes4(ret), IndexFacet_BalanceOutsideThreshold.selector);
 
-            // Declared $1800.0006 (3_000_001 sat), just over 3x: TurnoverCapExceeded
-            steps[0] = _stepWithPools(address(wbtc), IndexStorage.USDC_ADDRESS, 3_000_001, pools);
-            vm.expectRevert(abi.encodeWithSelector(IndexFacet_TurnoverCapExceeded.selector, 180_000_060_000, cap));
+            // 3_000_001 sat = $1800.0006: over the cap
+            steps[0] = _stepWithPools(address(wbtc), address(weth), 3_000_001, pools);
+            vm.expectRevert(abi.encodeWithSelector(IndexFacet_TurnoverCapExceeded.selector, 180_000_060_000, capBoth));
+            h.rebalance(steps);
+
+            // (b) component -> USDC: only WBTC is $500 over (833_333 sat), the gap sums to
+            // 49_999_992_000 + 12_000, so the cap is $750 = 1.5 x the $500 trade (+6_000 rounding).
+            vm.revertToState(snapshot);
+            h.setTokenBalance(address(wbtc), 6_666_667 + 833_333);
+            uint256 capUsdc = 75_000_006_000;
+
+            // 1_250_000 sat = $750.00: under the cap
+            steps[0] = _stepWithPools(address(wbtc), IndexStorage.USDC_ADDRESS, 1_250_000, pools);
+            (ok, ret) = address(h).call(abi.encodeCall(h.rebalance, (steps)));
+            assertFalse(ok);
+            assertEq(bytes4(ret), IndexFacet_BalanceOutsideThreshold.selector);
+
+            // 1_250_001 sat = $750.0006: over the cap
+            steps[0] = _stepWithPools(address(wbtc), IndexStorage.USDC_ADDRESS, 1_250_001, pools);
+            vm.expectRevert(abi.encodeWithSelector(IndexFacet_TurnoverCapExceeded.selector, 75_000_060_000, capUsdc));
             h.rebalance(steps);
         }
 

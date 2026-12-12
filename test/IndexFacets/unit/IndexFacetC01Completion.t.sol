@@ -162,6 +162,60 @@ contract IndexFacetC01CompletionTest is IndexFacetTestBase {
         assertFalse(h.isConnectedToIndexExt());
     }
 
+    // SPEC: C1
+    function test_C1_reusedPoolInLaterHopOfLaterStep_reverts() public {
+        _atTargetWithIntent();
+        SwapStep[] memory steps = new SwapStep[](3);
+        steps[0] = _noopStep(address(wbtc), IndexStorage.USDC_ADDRESS, 1);
+        steps[1] = _noopStep(IndexStorage.USDC_ADDRESS, address(wbtc), 2);
+        // 2-hop step whose SECOND pool is step 0's pool: kills previous-step-only, first-pool-only
+        // and hop-0-only checks
+        steps[2] = _mk(NOOP_DEX, address(wbtc), IndexStorage.USDC_ADDRESS, 0, 0, false, _pool(3));
+        steps[2].instruction.tokens = new address[](3);
+        steps[2].instruction.tokens[0] = address(wbtc);
+        steps[2].instruction.tokens[1] = address(weth);
+        steps[2].instruction.tokens[2] = IndexStorage.USDC_ADDRESS;
+        steps[2].instruction.pools = new address[](2);
+        steps[2].instruction.pools[0] = _pool(3);
+        steps[2].instruction.pools[1] = _pool(1);
+        vm.expectRevert(abi.encodeWithSelector(IndexFacet_DuplicatePool.selector, _pool(1)));
+        h.rebalance(steps);
+    }
+
+    /// @dev WETH excess of 1e15 + 1 wei (worth 300_000_000.0000003 in USD8) sold for `out` raw USDC
+    function _sellWethExcess(uint256 out) internal returns (SwapStep[] memory steps) {
+        _atTargetWithIntent();
+        h.setTokenBalance(address(weth), 2e18 + 1e15 + 1);
+        c.pushLeg(1e15 + 1, out);
+        steps = new SwapStep[](1);
+        steps[0] = _mk(SCRIPT_DEX, address(weth), IndexStorage.USDC_ADDRESS, 1e15 + 1, 0, false, _pool(1));
+    }
+
+    // SPEC: C3
+    function test_C3_valueSpentRoundsUp() public {
+        // spend 300_000_000.0000003 rounds UP to 300_000_001 (a Floor mutant reports 300_000_000)
+        SwapStep[] memory steps = _sellWethExcess(2_970_000); // $2.97 = 297_000_000
+        vm.expectRevert(abi.encodeWithSelector(IndexFacet_StepBelowFairValue.selector, 0, 300_000_001, 297_000_000));
+        h.rebalance(steps);
+    }
+
+    // SPEC: C3
+    function test_C3_requiredMinimumRoundsUp() public {
+        // 300_000_001 * 9945 / 10_000 = 298_350_000.9945: minimum rounds UP to 298_350_001, so a
+        // received value of exactly the floored 298_350_000 (2_983_500 raw USDC) must revert
+        SwapStep[] memory steps = _sellWethExcess(2_983_500);
+        vm.expectRevert(abi.encodeWithSelector(IndexFacet_StepBelowFairValue.selector, 0, 300_000_001, 298_350_000));
+        h.rebalance(steps);
+    }
+
+    // SPEC: C3
+    function test_C3_requiredMinimumRoundedUp_exactlyAtMinimumPasses() public {
+        // 2_983_501 raw USDC = 298_350_100 >= 298_350_001: passes (non-USDC input leg, 55 bps)
+        SwapStep[] memory steps = _sellWethExcess(2_983_501);
+        h.rebalance(steps);
+        assertFalse(h.hasPendingIntent());
+    }
+
     // ── C2: steps <= MAX_STEPS_PER_TOKEN (2) x intent symbols ─────────────
 
     // SPEC: C2
