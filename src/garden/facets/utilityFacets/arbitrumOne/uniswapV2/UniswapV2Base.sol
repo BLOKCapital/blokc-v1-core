@@ -186,6 +186,8 @@ abstract contract UniswapV2Base {
         amounts = router.swapTokensForExactTokens(
             params.amountOut, params.amountInMax, params.path, address(this), params.deadline
         );
+        // SPEC: R1 (I03, I04): clear the unspent amountInMax - amountIn allowance
+        tokenIn.forceApprove(UNISWAP_V2_ROUTER_ADDRESS, 0);
 
         emit UniswapV2FacetTokensSwapped(
             params.path[0], params.path[params.path.length - 1], amounts[0], amounts[amounts.length - 1]
