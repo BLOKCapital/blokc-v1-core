@@ -15,6 +15,9 @@ import { UniswapV2Base as ArbUniV2Base } from "src/garden/facets/utilityFacets/a
 import { IUniswapV2 as IArbUniV2 } from "src/garden/facets/utilityFacets/arbitrumOne/uniswapV2/IUniswapV2.sol";
 import { UniswapV2Base as EthUniV2Base } from "src/garden/facets/utilityFacets/ethereum/uniswapV2/UniswapV2Base.sol";
 import { IUniswapV2 as IEthUniV2 } from "src/garden/facets/utilityFacets/ethereum/uniswapV2/IUniswapV2.sol";
+import { TraderJoeV2Base } from "src/garden/facets/utilityFacets/avalanche/traderJoeV2/TraderJoeV2Base.sol";
+import { ILBRouter } from "@joe-v2/src/interfaces/ILBRouter.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { PendleV2Base } from "src/garden/facets/utilityFacets/arbitrumOne/pendleV2/PendleV2Base.sol";
 
 contract RTToken is ERC20 {
@@ -306,5 +309,118 @@ contract PendlePtApprovalTest is Test {
         assertEq(pt.balanceOf(PENDLE_ROUTER), 50e18, "router did not receive PT");
         // (b) nothing left approved
         assertEq(pt.allowance(address(garden), PENDLE_ROUTER), 0, "PT allowance not reset");
+    }
+}
+
+// ───────────────────────── R1: TraderJoe V2 exact-output
+// ─────────────────────────
+
+/// @dev Pulls `pull` of `tokenIn` through the caller's allowance and returns [pull], the router's
+///      `amountsIn` shape for swapTokensForExactTokens / swapTokensForExactNATIVE.
+contract RTTJRouter {
+    RTToken public tokenIn;
+    uint256 public pull;
+
+    function configure(RTToken i, uint256 p) external {
+        tokenIn = i;
+        pull = p;
+    }
+
+    fallback(bytes calldata) external returns (bytes memory) {
+        tokenIn.transferFrom(msg.sender, address(this), pull);
+        uint256[] memory amounts = new uint256[](1);
+        amounts[0] = pull;
+        return abi.encode(amounts);
+    }
+}
+
+/// @dev LBFactory stand-in: every pair resolves to one fixed address.
+contract RTTJFactory {
+    fallback(bytes calldata) external returns (bytes memory) {
+        return abi.encode(uint16(25), address(0xBEEF), false, false);
+    }
+}
+
+/// @dev LiquidityPoolRegistry stand-in: every pool is registered.
+contract RTTJRegistry {
+    fallback(bytes calldata) external returns (bytes memory) {
+        return abi.encode(true);
+    }
+}
+
+contract RTTraderJoe is TraderJoeV2Base {
+    function exactTokens(
+        uint256 out,
+        uint256 maxIn,
+        ILBRouter.Path memory p,
+        address to,
+        uint256 dl
+    )
+        external
+        returns (uint256[] memory)
+    {
+        return _traderJoeV2SwapTokensForExactTokens(out, maxIn, p, to, dl);
+    }
+
+    function exactNative(
+        uint256 out,
+        uint256 maxIn,
+        ILBRouter.Path memory p,
+        address payable to,
+        uint256 dl
+    )
+        external
+        returns (uint256[] memory)
+    {
+        return _traderJoeV2SwapTokensForExactNative(out, maxIn, p, to, dl);
+    }
+}
+
+contract TraderJoeAllowanceResetTest is Test {
+    address internal constant TJ_ROUTER = 0x60aE616a2155Ee3d9A68541Ba4544862310933d4;
+    address internal constant TJ_FACTORY = 0xb43120c4745967fa9b93E79C149E66B0f2D6Fe0c;
+    address internal constant TJ_REGISTRY = 0xBa7898DbE9C2be340197e1fffe85FC5a3B977744;
+
+    uint256 internal constant MAX = 1000e6;
+    uint256 internal constant SPEND = 400e6;
+
+    RTToken internal tIn;
+    RTToken internal tOut;
+    RTTraderJoe internal garden;
+
+    function setUp() public {
+        tIn = new RTToken("IN");
+        tOut = new RTToken("OUT");
+        garden = new RTTraderJoe();
+        vm.etch(TJ_ROUTER, address(new RTTJRouter()).code);
+        RTTJRouter(TJ_ROUTER).configure(tIn, SPEND);
+        vm.etch(TJ_FACTORY, address(new RTTJFactory()).code);
+        vm.etch(TJ_REGISTRY, address(new RTTJRegistry()).code);
+        tIn.mint(address(garden), MAX);
+    }
+
+    function _path() internal view returns (ILBRouter.Path memory p) {
+        p.pairBinSteps = new uint256[](1);
+        p.pairBinSteps[0] = 25;
+        p.versions = new ILBRouter.Version[](1);
+        p.tokenPath = new IERC20[](2);
+        p.tokenPath[0] = IERC20(address(tIn));
+        p.tokenPath[1] = IERC20(address(tOut));
+    }
+
+    // SPEC: R1
+    function test_R1_traderJoeV2_swapTokensForExactTokens_resetsAllowance() public {
+        uint256[] memory r = garden.exactTokens(5e18, MAX, _path(), address(garden), block.timestamp + 1);
+        assertEq(r[0], SPEND, "return value changed");
+        assertEq(tIn.allowance(address(garden), TJ_ROUTER), 0, "router allowance not reset");
+        assertEq(tIn.balanceOf(address(garden)), MAX - SPEND, "input spend changed");
+    }
+
+    // SPEC: R1
+    function test_R1_traderJoeV2_swapTokensForExactNative_resetsAllowance() public {
+        uint256[] memory r = garden.exactNative(5e18, MAX, _path(), payable(address(garden)), block.timestamp + 1);
+        assertEq(r[0], SPEND, "return value changed");
+        assertEq(tIn.allowance(address(garden), TJ_ROUTER), 0, "router allowance not reset");
+        assertEq(tIn.balanceOf(address(garden)), MAX - SPEND, "input spend changed");
     }
 }
