@@ -1316,8 +1316,9 @@ contract MockERC20 is IERC20, IERC20Metadata {
         function test_rebalance_updatesLastRebalanceTimestamp() public {
             uint256 before = h.getLastRebalanceTimestamp();
             h.rebalance(_buildNoOpSwapSteps());
-            assertGt(h.getLastRebalanceTimestamp(), before);
-            assertEq(h.getLastRebalanceTimestamp(), block.timestamp);
+            // M05 (audit retest): this Garden is already inside every band, so the cooldown is not started
+            assertEq(h.getLastRebalanceTimestamp(), before);
+            assertTrue(h.getLastRebalanceTimestamp() != block.timestamp);
         }
 
         function test_rebalance_emitsRebalanceCompletedEvent() public {
