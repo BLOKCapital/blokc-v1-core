@@ -920,8 +920,9 @@ abstract contract IndexBase is FeeBase {
     /// @notice Whether a token's value is strictly outside its balance band around the target.
     /// @dev Band = ceil(targetValue x BALANCE_THRESHOLD_BPS / 10_000), BALANCE_THRESHOLD_BPS = 200
     ///      (2%). A diff exactly at the band is inside. Shared by the post-rebalance check and the
-    ///      pre-swap cooldown decision (SPEC: R2; CHECKS: test_R2_inBandGarden_cooldownNotStarted,
-    ///      test_R2_outOfBandGarden_cooldownStarts).
+    ///      pre-swap cooldown decision (SPEC: R2;
+    ///      CHECKS: test_R2_inBandGarden_rebalanceSucceeds_cooldownNotStarted,
+    ///      test_R2_outOfBandGarden_cooldownStartsAsToday).
     /// @param currentValue Current token value (USD 8 decimals)
     /// @param targetValue Target token value (USD 8 decimals)
     /// @return True when |currentValue - targetValue| exceeds the band
