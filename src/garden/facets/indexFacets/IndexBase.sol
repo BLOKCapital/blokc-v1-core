@@ -472,6 +472,9 @@ abstract contract IndexBase is FeeBase {
     ///      Reverts IndexFacet_TooManySteps when steps.length exceeds MAX_STEPS_PER_TOKEN times
     ///      the intent's symbol count (SPEC: C2). Runs the steps in public-rebalance mode, which
     ///      adds the per-rebalance pool check (C1) and the per-step fair-value check (C3).
+    ///      Sets lastRebalanceTimestamp only when some intent token was outside its band before
+    ///      the swaps (SPEC: R2, M05); the intent is cleared and RebalanceCompleted is emitted
+    ///      either way.
     /// @param steps Array of swap steps to execute
     function _rebalance(SwapStep[] calldata steps) internal {
         IndexStorage.Layout storage s = IndexStorage.layout();
@@ -533,7 +536,7 @@ abstract contract IndexBase is FeeBase {
         // CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap
         (address[] memory allowedTokens, uint256[] memory allowedPrices) =
             _allowedEndpoints(componentRegistry, s.pendingIntent.symbols, cachedPrices);
-        uint256 turnoverCapUsd8 = _rebalanceTurnoverCapUsd8(componentRegistry, cachedPrices);
+        (uint256 turnoverCapUsd8, bool driftedBefore) = _rebalanceTurnoverCapUsd8(componentRegistry, cachedPrices);
         _executeSwapSteps(steps, allowedTokens, allowedPrices, turnoverCapUsd8, true);
 
         // Verify final balances match targets within threshold and get post-swap total value
@@ -546,12 +549,14 @@ abstract contract IndexBase is FeeBase {
             revert IndexFacet_ExcessiveValueLoss(valueBefore, valueAfter);
         }
 
-        // Clear pending state and update timestamp
+        // Clear pending state. The cooldown starts only when some token was outside its band
+        // before the swaps (SPEC: R2, M05): an already-balanced Garden keeps its rebalance slot,
+        // and the event's next timestamp is then the unchanged, already-passed one.
         s.pendingIntent.active = false;
-        s.lastRebalanceTimestamp = block.timestamp;
+        if (driftedBefore) s.lastRebalanceTimestamp = block.timestamp;
         s.rebalancing = false;
 
-        uint256 nextRebalanceTimestamp = block.timestamp + IndexStorage.REBALANCE_INTERVAL;
+        uint256 nextRebalanceTimestamp = s.lastRebalanceTimestamp + IndexStorage.REBALANCE_INTERVAL;
 
         emit IIndex.RebalanceCompleted(address(this), s.indexAddress, block.timestamp, nextRebalanceTimestamp);
     }
@@ -785,13 +790,19 @@ abstract contract IndexBase is FeeBase {
     ///      A trade between two components counts on both sides (cap about 3x the trade); a
     ///      trade against the USDC deposit, which is not an intent symbol, counts once (cap
     ///      1.5x the trade) (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap).
+    ///      The same pre-swap loop reports whether any intent token is outside its balance band
+    ///      (_outsideBand), which decides whether the rebalance starts the cooldown (SPEC: R2).
+    /// @param componentRegistry The IndexComponentRegistry instance
+    /// @param cachedPrices The rebalance's price snapshot, parallel to pendingIntent.symbols
+    /// @return capUsd8 The turnover cap (USD 8 decimals)
+    /// @return drifted True when at least one intent token is outside its band before the swaps
     function _rebalanceTurnoverCapUsd8(
         IndexComponentRegistry componentRegistry,
         uint256[] memory cachedPrices
     )
         internal
         view
-        returns (uint256)
+        returns (uint256 capUsd8, bool drifted)
     {
         IndexStorage.Layout storage s = IndexStorage.layout();
         uint256 gapUsd8 = 0;
@@ -805,8 +816,9 @@ abstract contract IndexBase is FeeBase {
             );
             uint256 target = s.pendingIntent.targetValues[i];
             gapUsd8 += current > target ? current - target : target - current;
+            if (_outsideBand(current, target)) drifted = true;
         }
-        return Math.mulDiv(gapUsd8, TURNOVER_MARGIN_NUM, TURNOVER_MARGIN_DEN, Math.Rounding.Floor);
+        capUsd8 = Math.mulDiv(gapUsd8, TURNOVER_MARGIN_NUM, TURNOVER_MARGIN_DEN, Math.Rounding.Floor);
     }
 
     /// @dev Checks whether a selector belongs to the DEX module by querying the FacetRegistry.
@@ -896,18 +908,27 @@ abstract contract IndexBase is FeeBase {
             // Use STORED targetValues from intent creation (prevents target drift)
             uint256 targetValue = s.pendingIntent.targetValues[i];
 
-            // Calculate threshold
-            uint256 threshold = Math.mulDiv(targetValue, IndexStorage.BALANCE_THRESHOLD_BPS, 10_000, Math.Rounding.Ceil);
-
-            // Verify within threshold (use abs diff to avoid underflow)
-            uint256 diff = currentValue > targetValue ? currentValue - targetValue : targetValue - currentValue;
-            if (diff > threshold) {
+            if (_outsideBand(currentValue, targetValue)) {
                 revert IndexFacet_BalanceOutsideThreshold(symbol, currentValue, targetValue);
             }
         }
 
         // Add USDC deposit token value to fresh total
         freshTotalValueUsd += _getUsdcValueUsd(componentRegistry, s.pendingIntent.symbols);
+    }
+
+    /// @notice Whether a token's value is strictly outside its balance band around the target.
+    /// @dev Band = ceil(targetValue x BALANCE_THRESHOLD_BPS / 10_000), BALANCE_THRESHOLD_BPS = 200
+    ///      (2%). A diff exactly at the band is inside. Shared by the post-rebalance check and the
+    ///      pre-swap cooldown decision (SPEC: R2; CHECKS: test_R2_inBandGarden_cooldownNotStarted,
+    ///      test_R2_outOfBandGarden_cooldownStarts).
+    /// @param currentValue Current token value (USD 8 decimals)
+    /// @param targetValue Target token value (USD 8 decimals)
+    /// @return True when |currentValue - targetValue| exceeds the band
+    function _outsideBand(uint256 currentValue, uint256 targetValue) internal pure returns (bool) {
+        uint256 threshold = Math.mulDiv(targetValue, IndexStorage.BALANCE_THRESHOLD_BPS, 10_000, Math.Rounding.Ceil);
+        uint256 diff = currentValue > targetValue ? currentValue - targetValue : targetValue - currentValue;
+        return diff > threshold;
     }
 
     /// @notice Calculate total garden value in USD using cached oracle prices.

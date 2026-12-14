@@ -71,7 +71,9 @@ interface IIndex {
     /// @param garden The address of the garden that was rebalanced
     /// @param indexAddress The address of the connected index contract
     /// @param timestamp The block timestamp when the rebalance was executed
-    /// @param nextRebalanceTimestamp The earliest timestamp at which the next rebalance can occur
+    /// @param nextRebalanceTimestamp lastRebalanceTimestamp + REBALANCE_INTERVAL. When every intent
+    ///        token was already inside its band before the swaps, the cooldown does not start
+    ///        (SPEC: R2, M05), so this is the previous, already-passed value
     event RebalanceCompleted(
         address indexed garden, address indexed indexAddress, uint256 timestamp, uint256 nextRebalanceTimestamp
     );
