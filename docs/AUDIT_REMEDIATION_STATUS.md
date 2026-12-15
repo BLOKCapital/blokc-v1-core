@@ -7,38 +7,40 @@
 | Baseline before this remediation | `4af5d77` |
 | Branch | First round merged to `main` via PR #78 (`3253c26`); C01/I04 completion on `audit/c01-complete` |
 | Remediation date | 26 October 2026; C01 and I04 completed 13 December 2026 |
-| Scope | All 18 findings in the report |
+| Scope | All 18 findings in the report, including the open/partial findings called out in the review's prioritised action list |
 
 This document records how each of the 18 findings in the report was remediated, with the
 fix commits and the tests that prove each fix. It supplements, and does not replace, the
-report itself.
+report itself. The review's own status table (referenced below) is a point-in-time snapshot
+of `4af5d77`.
 
 ---
 
 ## 1. Status summary
 
-| ID | Status in report (`200c711`) | Status after remediation | Commit |
-|---|---|---|---|
-| C01 | Open | **Addressed** — per-step hop cap, path-shape checks, circular-swap rejection; on public rebalance: each pool once per rebalance, step cap (2 × intent tokens), per-step oracle fair-value floor | `17a31bb`, `2cf0af4`, `e3b297f`, `8bb88cf` |
-| C02 | Open | **Addressed (hardened)** — tracked approvals, `revokeTokens`, transfer-time clearing, layout-version validation | `3879c0d`, `7cc51fe` |
-| H01 | Open | **Addressed** — Pre-session allowances let the owner bypass all fees: fixed as recommended | `ad03c66` |
-| H02 | Open | **Addressed** — Owner-chosen index registries let the owner settle zero fees: fixed as recommended | `ad03c66` |
-| H03 | Open | **Addressed** — All-empty batch wedges `cumulativeRebalance` forever: fixed as recommended | `ad03c66` |
-| H04 | Open | **Addressed** — Anyone can move 0.5%/day into a non-index token: fixed as recommended | `ad03c66` |
-| M01 | Open | **Addressed** — Failed Rebalancer payouts redistributed to next batch and captured: fixed as recommended | `ad03c66` |
-| M02 | Open | **Addressed** — Owner parks value in a non-index token to settle zero fees: fixed as recommended | `ad03c66` |
-| M03 | Open | **Addressed** — Cursor reset skips the 24h cooldown: fixed as recommended | `ad03c66` |
-| M04 | Open | **Addressed** — `INACTIVE` halts `cumulativeRebalance` | `64aa35d` |
-| M05 | Open | **Addressed** — empty step sets revert before any state change; a rebalance of a Garden whose components were all already inside the 2% band no longer starts the 24h cooldown (auditor's second option) | `17a31bb`, `f563173` |
-| L02 | Open | **Addressed** — selectors moved to another module are not removed | `cd1cb69` |
-| L03 | Open | **Addressed** — live owner getters + ownership-indexed views | `bc5a6bf` |
-| I02 | Open | **Addressed** — registration rejects non-8-decimal feeds | `bc5a6bf` |
-| I01 | Open | **Addressed** — PT approved to the router before the sale and reset to 0 after; regression test added | `ad03c66`, `8ed96f1` |
-| I03 | Open | **Addressed** — Camelot exact-output ABI/path and Algebra fee/TWAP reads corrected; router allowance reset to 0 after every exact-output swap; single-hop fork-validated | `b45afa5`, `705338c`, `83b6260` |
-| I04 | Open | **Addressed and fork-validated** — Uniswap V3 exact-output path reversed; single- and multi-hop exact-output swaps pass against the live Uniswap V3 router on an Arbitrum fork; router allowance reset to 0 after every exact-output swap | `b45afa5`, `f9cb561`, `83b6260` |
-| L01 | Open | **Addressed** — strict reads revert on stale or deviation-rejected prices, as recommended; the resulting pause of disconnects during a feed outage is an accepted, documented policy | `ad03c66` + `docs/OPERATIONAL_RUNBOOK.md` |
+| ID | Status in report (`200c711`) | Review status at `4af5d77` | Status after remediation | Commit |
+|---|---|---|---|---|
+| C01 | Open | Partial | **Addressed** — per-step hop cap, path-shape checks, circular-swap rejection; on public rebalance: each pool once per rebalance, step cap (2 × intent tokens), per-step oracle fair-value floor | `17a31bb`, `2cf0af4`, `e3b297f`, `8bb88cf` |
+| C02 | Open | Addressed for new gardens | **Addressed (hardened)** — tracked approvals, `revokeTokens`, transfer-time clearing, layout-version validation | `3879c0d`, `7cc51fe` |
+| H01 | Open | Addressed | **Addressed** — Pre-session allowances let the owner bypass all fees: fixed as recommended | `ad03c66` |
+| H02 | Open | Addressed | **Addressed** — Owner-chosen index registries let the owner settle zero fees: fixed as recommended | `ad03c66` |
+| H03 | Open | Addressed | **Addressed** — All-empty batch wedges `cumulativeRebalance` forever: fixed as recommended | `ad03c66` |
+| H04 | Open | Addressed | **Addressed** — Anyone can move 0.5%/day into a non-index token: fixed as recommended | `ad03c66` |
+| M01 | Open | Addressed | **Addressed** — Failed Rebalancer payouts redistributed to next batch and captured: fixed as recommended | `ad03c66` |
+| M02 | Open | Addressed | **Addressed** — Owner parks value in a non-index token to settle zero fees: fixed as recommended | `ad03c66` |
+| M03 | Open | Addressed | **Addressed** — Cursor reset skips the 24h cooldown: fixed as recommended | `ad03c66` |
+| M04 | Open | Open | **Addressed** — `INACTIVE` halts `cumulativeRebalance` | `64aa35d` |
+| M05 | Open | Open | **Addressed** — empty step sets revert before any state change; a rebalance of a Garden whose components were all already inside the 2% band no longer starts the 24h cooldown (auditor's second option) | `17a31bb`, `f563173` |
+| L02 | Open | Open | **Addressed** — selectors moved to another module are not removed | `cd1cb69` |
+| L03 | Open | Open | **Addressed** — live owner getters + ownership-indexed views | `bc5a6bf` |
+| I02 | Open | Open | **Addressed** — registration rejects non-8-decimal feeds | `bc5a6bf` |
+| I01 | Open | Addressed | **Addressed** — PT approved to the router before the sale and reset to 0 after; regression test added | `ad03c66`, `8ed96f1` |
+| I03 | Open | Open | **Addressed** — Camelot exact-output ABI/path and Algebra fee/TWAP reads corrected; router allowance reset to 0 after every exact-output swap; single-hop fork-validated | `b45afa5`, `705338c`, `83b6260` |
+| I04 | Open | Open | **Addressed and fork-validated** — Uniswap V3 exact-output path reversed; single- and multi-hop exact-output swaps pass against the live Uniswap V3 router on an Arbitrum fork; router allowance reset to 0 after every exact-output swap | `b45afa5`, `f9cb561`, `83b6260` |
+| L01 | Open | Addressed, liveness trade-off | **Addressed** — strict reads revert on stale or deviation-rejected prices, as recommended; the resulting pause of disconnects during a feed outage is an accepted, documented policy | `ad03c66` + `docs/OPERATIONAL_RUNBOOK.md` |
 
-All 18 findings are addressed. Recommendations from the report that were deliberately not
+At the baseline the review counted 10 addressed, 1 partial, and 7 open. After this
+remediation, all 18 findings are addressed. Recommendations from the report that were deliberately not
 adopted are listed with their reasons in section 5. No finding is silently marked closed.
 Findings already addressed at `4af5d77` (H01, H02, H03, H04, M01, M02, M03, I01)
 were not changed except where a shared code path required it.
@@ -324,7 +326,7 @@ bash test/check_storage_registry.sh
 | L01 exit freeze during stale feeds | Accepted policy | Operations runbook |
 | I03/I04 fork validation | Both fork-validated | — |
 | L02 already-bricked gardens cannot be repaired on-chain | Not applicable | No Gardens exist; V1 launches as a fresh deployment |
-| DAO key / timelock centralisation | Out of scope of this remediation | Governance deployment |
+| DAO key / timelock centralisation (review §4.4) | Out of scope of this remediation | Governance deployment |
 
 **Recommendations not adopted, with reasons.**
 
@@ -336,3 +338,18 @@ bash test/check_storage_registry.sh
 | I03 | Multi-hop Camelot exact-output fork test | Planned; single-hop is fork-validated and the multi-hop encoding is unit-tested. |
 
 ---
+
+---
+
+## 6. Review action-list closure
+
+| Priority | Action | Status |
+|---|---|---|
+| P0 | Re-test C01 with nonzero gap and long multi-hop path; add per-hop accounting or hop/pool cap | **Closed** — hop cap, circular rejection, pool once per rebalance, step cap, per-step fair value; tests added |
+| P0 | Fix M04 and M05 | **Closed** |
+| P0 | Fix L02 before deployment | **Closed** |
+| P1 | Add `revokeTokens` and clear allowances on `transferOwnership` | **Closed** |
+| P1 | Fix L03 and I02 | **Closed** |
+| P2 | Decide the L01 liveness policy and document it | **Closed** — option (a) accepted and documented |
+| P2 | Fix I03/I04 before enabling exact-output | **Closed** — I03 and I04 both fork-validated |
+| P2 | Request a retest addendum and a PoC repository link | External action; not a code change |
