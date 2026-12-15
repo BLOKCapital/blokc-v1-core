@@ -207,6 +207,8 @@ abstract contract CamelotV3Base {
                 limitSqrtPrice: params.limitSqrtPrice
             })
         );
+        // SPEC: R1 (I03, I04): clear the unspent amountInMaximum - amountIn allowance
+        IERC20(params.tokenIn).forceApprove(CAMELOT_V3_ROUTER_ADDRESS, 0);
 
         emit CamelotV3FacetTokensSwapped(params.tokenIn, params.tokenOut, amountIn, params.amountOut);
     }
@@ -225,6 +227,8 @@ abstract contract CamelotV3Base {
                 amountInMaximum: params.amountInMaximum
             })
         );
+        // SPEC: R1 (I03, I04): clear the unspent amountInMaximum - amountIn allowance
+        IERC20(params.path[0]).forceApprove(CAMELOT_V3_ROUTER_ADDRESS, 0);
 
         emit CamelotV3FacetTokensSwapped(
             params.path[0], params.path[params.path.length - 1], amountIn, params.amountOut

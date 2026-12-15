@@ -90,8 +90,11 @@ error IndexFacet_OracleSnapshotMismatch();
 /// @param token The disallowed endpoint token
 error IndexFacet_SwapTokenNotAllowed(address token);
 
-/// @notice Thrown when a rebalance's cumulative declared input value exceeds the
-///         1.5x weight-gap turnover cap
+/// @notice Thrown when a rebalance's cumulative declared input value exceeds the turnover
+///         cap: 1.5 x the sum of |current - target| over the intent symbols. A trade between
+///         two components counts on both sides (cap about 3x the trade); a trade against the
+///         USDC deposit, which is not an intent symbol, counts once (cap 1.5x the trade)
+///         (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap)
 /// @param turnover The cumulative declared input value (USD 8 decimals)
 /// @param cap The turnover cap (USD 8 decimals)
 error IndexFacet_TurnoverCapExceeded(uint256 turnover, uint256 cap);
@@ -151,14 +154,27 @@ error IndexFacet_InvalidSwapPath();
 /// @param maxHops The maximum allowed hops per step
 error IndexFacet_TooManyHops(uint256 hops, uint256 maxHops);
 
-/// @notice Thrown when a swap step names the same pool more than once — repeated pools can
-///         round-trip the same notional while paying a fee per hop
+/// @notice Thrown when a swap step names the same pool more than once, or (public rebalance
+///         only, SPEC: C1) when a pool already used by an earlier step of the same rebalance is
+///         named again — repeated pools can round-trip the same notional while paying a fee per hop
 /// @param pool The duplicated pool address
 error IndexFacet_DuplicatePool(address pool);
 
 /// @notice Thrown when a swap step's path starts and ends on the same token (round-trip churn)
 /// @param token The token appearing at both endpoints
 error IndexFacet_CircularSwap(address token);
+
+/// @notice Thrown when a public rebalance has more steps than MAX_STEPS_PER_TOKEN per intent symbol
+/// @param steps The number of steps supplied
+/// @param maxSteps The step limit for this intent
+error IndexFacet_TooManySteps(uint256 steps, uint256 maxSteps);
+
+/// @notice Thrown when a public rebalance step returns less oracle value than it spent, beyond
+///         STEP_FAIR_VALUE_TOLERANCE_BPS
+/// @param index The step index
+/// @param valueSpentUsd8 Measured input spend valued at the snapshot price (USD 8 decimals)
+/// @param valueReceivedUsd8 Measured output valued at the snapshot price (USD 8 decimals)
+error IndexFacet_StepBelowFairValue(uint256 index, uint256 valueSpentUsd8, uint256 valueReceivedUsd8);
 
 /**
  * @title IndexBase
@@ -454,7 +470,7 @@ abstract contract IndexBase is FeeBase {
         // converts 100% of NAV, bounded by its own exit guard + residue check).
         (address[] memory allowedTokens, uint256[] memory allowedPrices) =
             _allowedEndpoints(componentRegistry, symbols, cachedPrices);
-        _executeSwapSteps(steps, allowedTokens, allowedPrices, type(uint256).max);
+        _executeSwapSteps(steps, allowedTokens, allowedPrices, type(uint256).max, false);
 
         // Residue check: every non-USDC component must be fully converted, otherwise fees
         // would settle on a partial unwind (safe direction: revert → garden stays connected)
@@ -556,6 +572,12 @@ abstract contract IndexBase is FeeBase {
     /// @dev Callers provide swap steps with dexId + SwapInstruction. The selector is resolved
     ///      from the PoolRegistry at execution time. Uses a custom rebalancing flag instead
     ///      of OZ ReentrancyGuard to avoid conflicts with nonReentrant on DEX facets.
+    ///      Reverts IndexFacet_TooManySteps when steps.length exceeds MAX_STEPS_PER_TOKEN times
+    ///      the intent's symbol count (SPEC: C2). Runs the steps in public-rebalance mode, which
+    ///      adds the per-rebalance pool check (C1) and the per-step fair-value check (C3).
+    ///      Sets lastRebalanceTimestamp only when some intent token was outside its band before
+    ///      the swaps (SPEC: R2, M05); the intent is cleared and RebalanceCompleted is emitted
+    ///      either way.
     /// @param steps Array of swap steps to execute
     function _rebalance(SwapStep[] calldata steps) internal {
         IndexStorage.Layout storage s = IndexStorage.layout();
@@ -593,6 +615,9 @@ abstract contract IndexBase is FeeBase {
         // cooldown without moving any value (M05).
         if (steps.length == 0) revert IndexFacet_EmptyRebalance();
 
+        uint256 maxSteps = MAX_STEPS_PER_TOKEN * s.pendingIntent.symbols.length; // SPEC: C2
+        if (steps.length > maxSteps) revert IndexFacet_TooManySteps(steps.length, maxSteps);
+
         (, address componentRegistryAddress,) = _protocolAddresses();
         IndexComponentRegistry componentRegistry = IndexComponentRegistry(componentRegistryAddress);
 
@@ -608,13 +633,14 @@ abstract contract IndexBase is FeeBase {
 
         uint256 valueBefore = _calculateTotalValue(componentRegistry, cachedPrices);
 
-        // Endpoints restricted to intent symbols + USDC; declared input capped at 1.5x
-        // the weight gap — honest routes turn over ~the gap, so anything beyond the
-        // margin is churn, not rebalancing.
+        // Endpoints restricted to intent symbols + USDC; declared input capped at 1.5 x the sum
+        // of |current - target| over the intent symbols: about 3x a component-to-component
+        // trade, 1.5x a trade against the USDC deposit (not an intent symbol).
+        // CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap
         (address[] memory allowedTokens, uint256[] memory allowedPrices) =
             _allowedEndpoints(componentRegistry, s.pendingIntent.symbols, cachedPrices);
-        uint256 turnoverCapUsd8 = _rebalanceTurnoverCapUsd8(componentRegistry, cachedPrices);
-        _executeSwapSteps(steps, allowedTokens, allowedPrices, turnoverCapUsd8);
+        (uint256 turnoverCapUsd8, bool driftedBefore) = _rebalanceTurnoverCapUsd8(componentRegistry, cachedPrices);
+        _executeSwapSteps(steps, allowedTokens, allowedPrices, turnoverCapUsd8, true);
 
         // Verify final balances match targets within threshold and get post-swap total value
         uint256 valueAfter = _verifyBalancesMatchTargets(componentRegistry, cachedPrices);
@@ -626,18 +652,23 @@ abstract contract IndexBase is FeeBase {
             revert IndexFacet_ExcessiveValueLoss(valueBefore, valueAfter);
         }
 
-        // Clear pending state and update timestamp
+        // Clear pending state. The cooldown starts only when some token was outside its band
+        // before the swaps (SPEC: R2, M05): an already-balanced Garden keeps its rebalance slot,
+        // and the event's next timestamp is then the unchanged, already-passed one.
         s.pendingIntent.active = false;
-        s.lastRebalanceTimestamp = block.timestamp;
+        if (driftedBefore) s.lastRebalanceTimestamp = block.timestamp;
         s.rebalancing = false;
 
-        uint256 nextRebalanceTimestamp = block.timestamp + IndexStorage.REBALANCE_INTERVAL;
+        uint256 nextRebalanceTimestamp = s.lastRebalanceTimestamp + IndexStorage.REBALANCE_INTERVAL;
 
         emit IIndex.RebalanceCompleted(address(this), s.indexAddress, block.timestamp, nextRebalanceTimestamp);
     }
 
-    /// @dev 1.5x margin over the weight gap: covers per-leg fees, intent-to-execution
-    ///      drift, and partial-fill sizing. A false rejection is retryable after
+    /// @dev 1.5x margin over the weight gap, the sum of |current - target| over the intent
+    ///      symbols. A trade between two components counts on both sides (cap about 3x the
+    ///      trade); a trade against the USDC deposit, which is not an intent symbol, counts once
+    ///      (cap 1.5x the trade) (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap). Covers per-leg fees,
+    ///      intent-to-execution drift, and partial-fill sizing. A false rejection is retryable after
     ///      INTENT_INTERVAL — it costs gas, not liveness.
     uint256 internal constant TURNOVER_MARGIN_NUM = 15_000;
     uint256 internal constant TURNOVER_MARGIN_DEN = 10_000;
@@ -648,24 +679,40 @@ abstract contract IndexBase is FeeBase {
     ///      leakage per step (C01 residual). Legitimate rebalance/unwind routes are 1-2 hops.
     uint256 internal constant MAX_HOPS_PER_STEP = 4;
 
+    /// @dev Public rebalance step limit per intent symbol: at most 2 x symbols.length steps
+    ///      (SPEC: C2; CHECKS: test_C2_exactlyTwoPerToken_ok,
+    ///      test_C2_oneMoreThanLimit_reverts).
+    uint256 internal constant MAX_STEPS_PER_TOKEN = 2;
+
+    /// @dev Per-step fair-value tolerance for the public rebalance: 55 bps = 0.3% pool fee +
+    ///      0.25% slippage (SPEC: C3; CHECKS: test_C3_halfPercentBelowFair_passes,
+    ///      test_C3_onePercentBelowFair_reverts, test_C3_usdcLeg_exactlyAtMinimum_passes,
+    ///      test_C3_usdcLeg_belowMinimumByOneUnit_reverts).
+    uint256 internal constant STEP_FAIR_VALUE_TOLERANCE_BPS = 55;
+
     /// @notice Execute swap steps through the DEX facets with endpoint and turnover
     ///         containment.
     /// @dev Validates each step's path shape and hop bound, both path endpoints against
-    ///      the allowed token list, tracks the cumulative declared input value against the
-    ///      turnover cap, then resolves and calls the DEX facet. Intermediate multi-hop
-    ///      tokens are unconstrained, but a step may not repeat a pool or start and end on
-    ///      the same token.
+    ///      the allowed token list, then resolves and calls the DEX facet. Intermediate
+    ///      multi-hop tokens are unconstrained, but a step may not repeat a pool or start and
+    ///      end on the same token. When `isPublicRebalance` is true (only `_rebalance`) it also:
+    ///      tracks the cumulative declared input against the turnover cap; rejects a pool seen
+    ///      in any earlier step (SPEC: C1); and checks each step's fair value after the swap
+    ///      (SPEC: C3, see _checkStepFairValue). The owner-only unwind passes false: its honest
+    ///      sells share hub pools and its own exit guard bounds the loss.
     /// @param steps Array of swap steps to execute
     /// @param allowedTokens Endpoint allowlist: USDC + the active session's/intent's symbols
     /// @param allowedPrices Oracle prices for allowedTokens (USD 8 decimals; USDC = 1e8),
-    ///        same index order — used to price each step's declared input against the cap
-    /// @param maxTurnoverUsd8 Cumulative declared-input cap in USD 8 decimals
-    ///        (type(uint256).max exempts the caller, e.g. the unwind's own exit guard)
+    ///        same index order — used to price each step's input and output
+    /// @param maxTurnoverUsd8 Cumulative declared-input cap in USD 8 decimals; ignored when
+    ///        `isPublicRebalance` is false
+    /// @param isPublicRebalance True for the public `rebalance` path, false for the unwind
     function _executeSwapSteps(
         SwapStep[] calldata steps,
         address[] memory allowedTokens,
         uint256[] memory allowedPrices,
-        uint256 maxTurnoverUsd8
+        uint256 maxTurnoverUsd8,
+        bool isPublicRebalance
     )
         internal
     {
@@ -698,6 +745,16 @@ abstract contract IndexBase is FeeBase {
                         revert IndexFacet_DuplicatePool(instruction.pools[j]);
                     }
                 }
+                if (isPublicRebalance) {
+                    for (uint256 p = 0; p < i; p++) {
+                        address[] calldata priorPools = steps[p].instruction.pools;
+                        for (uint256 q = 0; q < priorPools.length; q++) {
+                            if (priorPools[q] == instruction.pools[j]) {
+                                revert IndexFacet_DuplicatePool(instruction.pools[j]);
+                            }
+                        }
+                    }
+                }
             }
             if (instruction.tokens[0] == instruction.tokens[instruction.tokens.length - 1]) {
                 revert IndexFacet_CircularSwap(instruction.tokens[0]);
@@ -708,12 +765,12 @@ abstract contract IndexBase is FeeBase {
             address inputToken = instruction.tokens[0];
             address outputToken = instruction.tokens[instruction.tokens.length - 1];
             uint256 inputPrice = _allowedEndpointPrice(inputToken, allowedTokens, allowedPrices);
-            _allowedEndpointPrice(outputToken, allowedTokens, allowedPrices); // reverts when disallowed
+            uint256 outputPrice = _allowedEndpointPrice(outputToken, allowedTokens, allowedPrices);
 
             // Turnover containment (C01): charge the declared input at the same oracle
             // snapshot the value guard uses. exactOutput steps declare their max spend,
             // so this bounds them conservatively.
-            if (maxTurnoverUsd8 != type(uint256).max && instruction.amountIn != 0) {
+            if (isPublicRebalance && instruction.amountIn != 0) {
                 uint8 decimals = IERC20Metadata(inputToken).decimals();
                 turnoverUsd8 += Math.mulDiv(instruction.amountIn, inputPrice, 10 ** decimals, Math.Rounding.Floor);
                 if (turnoverUsd8 > maxTurnoverUsd8) {
@@ -721,6 +778,7 @@ abstract contract IndexBase is FeeBase {
                 }
             }
 
+            uint256 inputBefore = isPublicRebalance ? IERC20(inputToken).balanceOf(address(this)) : 0;
             uint256 balanceBefore = IERC20(outputToken).balanceOf(address(this));
 
             // Call the DEX facet's swap function with the SwapInstruction
@@ -737,7 +795,51 @@ abstract contract IndexBase is FeeBase {
             if (received < minOutput) {
                 revert IndexFacet_InsufficientSwapOutput(i, outputToken, received, minOutput);
             }
+
+            if (isPublicRebalance) {
+                _checkStepFairValue(i, inputToken, inputBefore, inputPrice, outputToken, received, outputPrice);
+            }
         }
+    }
+
+    /// @notice Reverts when a public rebalance step returns less oracle value than it spent,
+    ///         beyond STEP_FAIR_VALUE_TOLERANCE_BPS (SPEC: C3).
+    /// @dev Spend is the input balance drop over the step, so exact-output steps are valued by
+    ///      what they really spent (CHECKS: test_C3_exactOutputOverspend_measuredByRealSpend).
+    ///      A step whose input balance does not drop counts as spending 0 and passes C3; it is
+    ///      still charged its declared input against the turnover cap and is covered by the
+    ///      final MAX_VALUE_LOSS_BPS check. Rounds against the
+    ///      caller: spend and the required minimum round up, value received rounds down.
+    ///      Requires valueReceived >= valueSpent * (10_000 - STEP_FAIR_VALUE_TOLERANCE_BPS) / 10_000.
+    ///      Only `_executeSwapSteps` calls it, and only for the public rebalance.
+    /// @param index Step index, reported in the revert
+    /// @param inputToken The step's first path token
+    /// @param inputBefore Garden balance of inputToken just before the swap call
+    /// @param inputPrice Snapshot price of inputToken (USD 8 decimals)
+    /// @param outputToken The step's last path token
+    /// @param received Output balance gained over the swap call
+    /// @param outputPrice Snapshot price of outputToken (USD 8 decimals)
+    function _checkStepFairValue(
+        uint256 index,
+        address inputToken,
+        uint256 inputBefore,
+        uint256 inputPrice,
+        address outputToken,
+        uint256 received,
+        uint256 outputPrice
+    )
+        internal
+        view
+    {
+        uint256 inputAfter = IERC20(inputToken).balanceOf(address(this));
+        uint256 spent = inputBefore > inputAfter ? inputBefore - inputAfter : 0;
+        uint256 valueSpent =
+            Math.mulDiv(spent, inputPrice, 10 ** IERC20Metadata(inputToken).decimals(), Math.Rounding.Ceil);
+        uint256 valueReceived =
+            Math.mulDiv(received, outputPrice, 10 ** IERC20Metadata(outputToken).decimals(), Math.Rounding.Floor);
+        uint256 minReceived =
+            Math.mulDiv(valueSpent, 10_000 - STEP_FAIR_VALUE_TOLERANCE_BPS, 10_000, Math.Rounding.Ceil);
+        if (valueReceived < minReceived) revert IndexFacet_StepBelowFairValue(index, valueSpent, valueReceived);
     }
 
     /// @dev Endpoint allowlist + parallel price list: USDC (priced 1e8) first, then the
@@ -787,14 +889,23 @@ abstract contract IndexBase is FeeBase {
 
     /// @dev Turnover cap for a rebalance: 1.5x the weight gap between the stored intent's
     ///      target values and the current balances, priced with the same cached snapshot
-    ///      the value guard uses.
+    ///      the value guard uses. The gap sums |current - target| over the intent symbols only.
+    ///      A trade between two components counts on both sides (cap about 3x the trade); a
+    ///      trade against the USDC deposit, which is not an intent symbol, counts once (cap
+    ///      1.5x the trade) (CHECKS: test_rebalance_turnoverCap_countsBothSidesOfGap).
+    ///      The same pre-swap loop reports whether any intent token is outside its balance band
+    ///      (_outsideBand), which decides whether the rebalance starts the cooldown (SPEC: R2).
+    /// @param componentRegistry The IndexComponentRegistry instance
+    /// @param cachedPrices The rebalance's price snapshot, parallel to pendingIntent.symbols
+    /// @return capUsd8 The turnover cap (USD 8 decimals)
+    /// @return drifted True when at least one intent token is outside its band before the swaps
     function _rebalanceTurnoverCapUsd8(
         IndexComponentRegistry componentRegistry,
         uint256[] memory cachedPrices
     )
         internal
         view
-        returns (uint256)
+        returns (uint256 capUsd8, bool drifted)
     {
         IndexStorage.Layout storage s = IndexStorage.layout();
         uint256 gapUsd8 = 0;
@@ -808,8 +919,9 @@ abstract contract IndexBase is FeeBase {
             );
             uint256 target = s.pendingIntent.targetValues[i];
             gapUsd8 += current > target ? current - target : target - current;
+            if (_outsideBand(current, target)) drifted = true;
         }
-        return Math.mulDiv(gapUsd8, TURNOVER_MARGIN_NUM, TURNOVER_MARGIN_DEN, Math.Rounding.Floor);
+        capUsd8 = Math.mulDiv(gapUsd8, TURNOVER_MARGIN_NUM, TURNOVER_MARGIN_DEN, Math.Rounding.Floor);
     }
 
     /// @dev Checks whether a selector belongs to the DEX module by querying the FacetRegistry.
@@ -899,18 +1011,28 @@ abstract contract IndexBase is FeeBase {
             // Use STORED targetValues from intent creation (prevents target drift)
             uint256 targetValue = s.pendingIntent.targetValues[i];
 
-            // Calculate threshold
-            uint256 threshold = Math.mulDiv(targetValue, IndexStorage.BALANCE_THRESHOLD_BPS, 10_000, Math.Rounding.Ceil);
-
-            // Verify within threshold (use abs diff to avoid underflow)
-            uint256 diff = currentValue > targetValue ? currentValue - targetValue : targetValue - currentValue;
-            if (diff > threshold) {
+            if (_outsideBand(currentValue, targetValue)) {
                 revert IndexFacet_BalanceOutsideThreshold(symbol, currentValue, targetValue);
             }
         }
 
         // Add USDC deposit token value to fresh total
         freshTotalValueUsd += _getUsdcValueUsd(componentRegistry, s.pendingIntent.symbols);
+    }
+
+    /// @notice Whether a token's value is strictly outside its balance band around the target.
+    /// @dev Band = ceil(targetValue x BALANCE_THRESHOLD_BPS / 10_000), BALANCE_THRESHOLD_BPS = 200
+    ///      (2%). A diff exactly at the band is inside. Shared by the post-rebalance check and the
+    ///      pre-swap cooldown decision (SPEC: R2;
+    ///      CHECKS: test_R2_inBandGarden_rebalanceSucceeds_cooldownNotStarted,
+    ///      test_R2_outOfBandGarden_cooldownStartsAsToday).
+    /// @param currentValue Current token value (USD 8 decimals)
+    /// @param targetValue Target token value (USD 8 decimals)
+    /// @return True when |currentValue - targetValue| exceeds the band
+    function _outsideBand(uint256 currentValue, uint256 targetValue) internal pure returns (bool) {
+        uint256 threshold = Math.mulDiv(targetValue, IndexStorage.BALANCE_THRESHOLD_BPS, 10_000, Math.Rounding.Ceil);
+        uint256 diff = currentValue > targetValue ? currentValue - targetValue : targetValue - currentValue;
+        return diff > threshold;
     }
 
     /// @notice Calculate total garden value in USD using cached oracle prices.

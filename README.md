@@ -9,7 +9,7 @@ This repository contains the diamond‑based core of Blok Capital: modular, upgr
 ### Architecture
 
 - **Gardens** – User‑specific, upgradeable investment vehicles implemented as **Diamond proxies (EIP‑2535)**.
-- **Garden Factory** – Deterministically deploys Gardens via `CREATE2` (up to 10 Gardens per user).
+- **Garden Factory** – Deterministically deploys Gardens via `CREATE2` (up to 10 Gardens per creating address; ownership can later be transferred).
 - **Index System** – Configurable index contracts and rebalance logic (e.g. market‑cap weighted).
 - **Facet Registry** – Single source of truth for allowed facets and function selectors.
 - **Protocol Status** – Controls protocol lifecycle and upgradeability via an ENS‑based security council.
@@ -189,7 +189,7 @@ RPC_URL=https://...
   Indices model baskets of assets with configurable strategies (e.g. market‑cap weighting) and a minimum rebalance interval. Gardens can link to indices for portfolio tracking and rebalancing.
 
 - **CREATE2 Garden Factory**:  
-  `GardenFactory` deploys Gardens using deterministic addresses, allowing up to 10 Garden instances per user.
+  `GardenFactory` deploys Gardens using deterministic addresses, allowing up to 10 Garden instances per creating address (ownership can later be transferred).
 
 ### Protocol Architecture
 

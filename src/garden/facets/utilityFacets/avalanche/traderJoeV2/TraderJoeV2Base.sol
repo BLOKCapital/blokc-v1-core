@@ -192,6 +192,8 @@ abstract contract TraderJoeV2Base {
 
         _safeApprove(tokenIn, TRADER_JOE_V2_ROUTER_ADDRESS, amountInMax);
         amountIn = _router().swapTokensForExactTokens(amountOut, amountInMax, path, to, deadline);
+        // SPEC: R1 (I03, I04): clear the unspent amountInMax - amountIn allowance
+        _safeApprove(tokenIn, TRADER_JOE_V2_ROUTER_ADDRESS, 0);
     }
 
     function _traderJoeV2SwapTokensForExactNative(
@@ -215,6 +217,8 @@ abstract contract TraderJoeV2Base {
 
         _safeApprove(tokenIn, TRADER_JOE_V2_ROUTER_ADDRESS, amountInMax);
         amountsIn = _router().swapTokensForExactNATIVE(amountOut, amountInMax, path, to, deadline);
+        // SPEC: R1 (I03, I04): clear the unspent amountInMax - amountIn allowance
+        _safeApprove(tokenIn, TRADER_JOE_V2_ROUTER_ADDRESS, 0);
     }
 
     function _traderJoeV2SwapNativeForExactTokens(

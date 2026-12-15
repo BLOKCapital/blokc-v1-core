@@ -71,7 +71,9 @@ interface IIndex {
     /// @param garden The address of the garden that was rebalanced
     /// @param indexAddress The address of the connected index contract
     /// @param timestamp The block timestamp when the rebalance was executed
-    /// @param nextRebalanceTimestamp The earliest timestamp at which the next rebalance can occur
+    /// @param nextRebalanceTimestamp lastRebalanceTimestamp + REBALANCE_INTERVAL. When every intent
+    ///        token was already inside its band before the swaps, the cooldown does not start
+    ///        (SPEC: R2, M05), so this is the previous, already-passed value
     event RebalanceCompleted(
         address indexed garden, address indexed indexAddress, uint256 timestamp, uint256 nextRebalanceTimestamp
     );
@@ -192,6 +194,11 @@ interface IIndex {
     /// @dev Can be called by anyone (permissionless).
     ///      Each SwapStep contains a dexId (resolved to a selector on-chain via PoolRegistry)
     ///      and a universal SwapInstruction with tokens, pools, and amounts.
+    ///      Reverts IndexFacet_TooManySteps (steps > 2 x intent symbols; CHECKS:
+    ///      test_C2_oneMoreThanLimit_reverts), IndexFacet_DuplicatePool (a pool reused anywhere
+    ///      in the call; CHECKS: test_C1_reusedPoolAcrossSteps_reverts) and
+    ///      IndexFacet_StepBelowFairValue (a step more than 55 bps below oracle value; CHECKS:
+    ///      test_C3_usdcLeg_belowMinimumByOneUnit_reverts).
     /// @param steps Array of swap steps from the caller
     function rebalance(SwapStep[] calldata steps) external;
 

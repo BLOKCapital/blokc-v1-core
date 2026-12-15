@@ -189,6 +189,8 @@ abstract contract UniswapV3Base {
 
         // Execute the swap
         uint256 amountIn = router.exactOutputSingle(swapParams);
+        // SPEC: R1 (I03, I04): clear the unspent amountInMaximum - amountIn allowance
+        tokenIn.forceApprove(UNISWAP_V3_ROUTER_ADDRESS, 0);
 
         // Emit the tokens swapped event
         emit UniswapV3FacetTokensSwapped(address(tokenIn), tokenOut, amountIn, params.amountOut);
@@ -222,6 +224,8 @@ abstract contract UniswapV3Base {
 
         // Execute the swap
         uint256 amountIn = router.exactOutput(swapParams);
+        // SPEC: R1 (I03, I04): clear the unspent amountInMaximum - amountIn allowance
+        tokenIn.forceApprove(UNISWAP_V3_ROUTER_ADDRESS, 0);
 
         // Emit the tokens swapped event
         emit UniswapV3FacetTokensSwapped(

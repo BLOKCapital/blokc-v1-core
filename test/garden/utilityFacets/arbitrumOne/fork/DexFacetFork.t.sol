@@ -99,6 +99,11 @@ contract DexFacetForkTest is Test {
     address internal constant CAMELOT_V2_POOL = 0x54B26fAf3671677C19F70c4B879A6f7B898F732c;
     address internal constant CAMELOT_V3_POOL = 0xB1026b8e7276e7AC75410F1fcbbe21796e8f7526;
 
+    /// @notice ARB token and the Uniswap V3 factory (used to resolve the 0.05% ARB/WETH pool, I04 tests)
+    address internal constant ARB = 0x912CE59144191C1204E64559FE8253a0e49E6548;
+    address internal constant UNISWAP_V3_FACTORY = 0x1F98431c8aD98523631AE4a59f267346ea31F984;
+    address internal uniV3ArbWethPool;
+
     /// @notice LiquidityPoolRegistry address hardcoded inside the current DEX facet sources
     address internal constant POOL_REGISTRY = 0x12e6c5117E0edb0E1A9ca7f7d3159b2807EA2C2C;
     /// @notice Previous pool registry address (some deployed/live protocol versions still
@@ -166,6 +171,11 @@ contract DexFacetForkTest is Test {
         }
 
         owner = makeAddr("gardenOwner");
+
+        // Canonical 0.05% ARB/WETH Uniswap V3 pool (second hop for the I04 multi-hop test)
+        (, bytes memory poolData) =
+            UNISWAP_V3_FACTORY.staticcall(abi.encodeWithSignature("getPool(address,address,uint24)", ARB, WETH, 500));
+        uniV3ArbWethPool = abi.decode(poolData, (address));
 
         // Fresh LiquidityPoolRegistry implementation etched over the address
         // hardcoded inside the DEX facets (old live registry is not used).
@@ -480,6 +490,113 @@ contract DexFacetForkTest is Test {
     }
 
     // ========================================================================
+    // I04: Uniswap V3 exact-output path order (real router)
+    // ========================================================================
+
+    function _uniExactOut(
+        address[] memory tokens,
+        address[] memory pools,
+        uint256 amountOut,
+        uint256 amountInMaximum
+    )
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodeWithSelector(
+            IUniswapV3.uniswapV3Swap.selector,
+            SwapInstruction({
+                amountIn: amountInMaximum,
+                amountOut: amountOut,
+                tokens: tokens,
+                pools: pools,
+                exactOutput: true,
+                deadline: 0
+            })
+        );
+    }
+
+    function _wethUsdcPath() internal pure returns (address[] memory t, address[] memory p) {
+        t = new address[](2);
+        t[0] = WETH;
+        t[1] = USDC;
+        p = new address[](1);
+        p[0] = UNISWAP_V3_POOL;
+    }
+
+    function _usdcWethArbPath() internal view returns (address[] memory t, address[] memory p) {
+        t = new address[](3);
+        t[0] = USDC;
+        t[1] = WETH;
+        t[2] = ARB;
+        p = new address[](2);
+        p[0] = UNISWAP_V3_POOL;
+        p[1] = uniV3ArbWethPool;
+    }
+
+    /// @notice Single-hop exact output WETH -> USDC: exactly amountOut received, spend <= max.
+    function testFork_UniswapV3_ExactOutputSingle() public {
+        uint256 amountInMaximum = WETH_AMOUNT;
+        _fundGardenFromPool(UNISWAP_V3_POOL, amountInMaximum);
+        uint256 expected =
+            IUniswapV3(address(garden)).uniswapV3Quote(_quoteInstruction(UNISWAP_V3_POOL, amountInMaximum));
+        uint256 amountOut = expected * 90 / 100;
+        (address[] memory t, address[] memory p) = _wethUsdcPath();
+
+        (uint256 outReceived, uint256 wethSpent) =
+            _executeSwap(IUniswapV3.uniswapV3Swap.selector, _uniExactOut(t, p, amountOut, amountInMaximum));
+
+        assertEq(outReceived, amountOut, "exact output not delivered");
+        assertGt(wethSpent, 0, "no input spent");
+        assertLe(wethSpent, amountInMaximum, "input exceeded maximum");
+        assertEq(IERC20(WETH).balanceOf(address(garden)), amountInMaximum - wethSpent, "unexpected WETH balance");
+    }
+
+    /// @notice Multi-hop exact output USDC -> WETH -> ARB. A wrongly ordered path cannot
+    ///         resolve the pools on the router, so success proves the encoding order.
+    function testFork_UniswapV3_ExactOutputMultiHop() public {
+        assertTrue(uniV3ArbWethPool != address(0), "ARB/WETH 0.05% pool not found");
+        uint256 amountInMaximum = 50e6; // $50 USDC budget
+        uint256 amountOut = 10e18; // 10 ARB
+        deal(USDC, address(garden), amountInMaximum);
+        (address[] memory t, address[] memory p) = _usdcWethArbPath();
+
+        uint256 arbBefore = IERC20(ARB).balanceOf(address(garden));
+        vm.prank(owner);
+        (bool ok, bytes memory ret) = address(garden).call(_uniExactOut(t, p, amountOut, amountInMaximum));
+        if (!ok) {
+            assembly {
+                revert(add(ret, 32), mload(ret))
+            }
+        }
+
+        uint256 usdcSpent = amountInMaximum - IERC20(USDC).balanceOf(address(garden));
+        assertEq(IERC20(ARB).balanceOf(address(garden)) - arbBefore, amountOut, "exact ARB output not delivered");
+        assertGt(usdcSpent, 0, "no USDC spent");
+        assertLe(usdcSpent, amountInMaximum, "input exceeded maximum");
+        assertEq(IERC20(WETH).balanceOf(address(garden)), 0, "intermediate WETH left behind");
+    }
+
+    /// @notice amountInMaximum too low: the router must reject (single hop).
+    function testFork_UniswapV3_ExactOutputSingle_TooLowMaxReverts() public {
+        _fundGardenFromPool(UNISWAP_V3_POOL, WETH_AMOUNT);
+        uint256 expected = IUniswapV3(address(garden)).uniswapV3Quote(_quoteInstruction(UNISWAP_V3_POOL, WETH_AMOUNT));
+        (address[] memory t, address[] memory p) = _wethUsdcPath();
+        vm.prank(owner);
+        (bool ok,) = address(garden).call(_uniExactOut(t, p, expected * 90 / 100, 1));
+        assertFalse(ok, "too-low amountInMaximum must revert");
+    }
+
+    /// @notice amountInMaximum too low: the router must reject (multi hop).
+    function testFork_UniswapV3_ExactOutputMultiHop_TooLowMaxReverts() public {
+        deal(USDC, address(garden), 50e6);
+        (address[] memory t, address[] memory p) = _usdcWethArbPath();
+        vm.prank(owner);
+        (bool ok,) = address(garden).call(_uniExactOut(t, p, 10e18, 1));
+        assertFalse(ok, "too-low amountInMaximum must revert");
+    }
+
+    // ========================================================================
     // Swap helpers
     // ========================================================================
 
@@ -746,6 +863,9 @@ contract DexFacetForkTest is Test {
             vm.store(registryAddress, keccak256(abi.encode(pools[i], uint256(8))), bytes32(0));
             vm.store(registryAddress, keccak256(abi.encode(pools[i], uint256(10))), bytes32(0));
         }
+        // Extra pool registered for the I04 multi-hop test
+        vm.store(registryAddress, keccak256(abi.encode(uniV3ArbWethPool, uint256(8))), bytes32(0));
+        vm.store(registryAddress, keccak256(abi.encode(uniV3ArbWethPool, uint256(10))), bytes32(0));
     }
 
     function _registerDexesAndPools() internal {
@@ -772,6 +892,16 @@ contract DexFacetForkTest is Test {
                     tokenB: USDC,
                     dexId: DEX_UNISWAP_V3,
                     pairName: "WETH/USDC"
+                })
+            );
+
+            lpr.addPool(
+                ILiquidityPoolRegistry.AddPoolParams({
+                    poolAddress: uniV3ArbWethPool,
+                    tokenA: ARB,
+                    tokenB: WETH,
+                    dexId: DEX_UNISWAP_V3,
+                    pairName: "ARB/WETH"
                 })
             );
 
